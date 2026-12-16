@@ -534,7 +534,7 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
         .as_str()
         .context("Missing conversation")?;
     let _mode_guard = crate::conversation_mode::turn_lock(home, ctx).await?;
-    if input.get("accepted_work_continuation").is_some() {
+    if input.get("accepted_work_continuation").is_some() || input.get("agent_wake").is_some() {
         let source: Message = serde_json::from_value(input["trigger"].clone())?;
         crate::slack::Slack::new(c, c.secrets(home)?)?
             .authorize_continuation(c, &source)
@@ -715,8 +715,11 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
     let projection = crate::projection::metadata(input, &format!("slack:{}", c.id), &init);
     let ambient = host_attention || optional_participation(c, input);
     let continuation = input.get("accepted_work_continuation").is_some();
+    let agent_wake = input.get("agent_wake").is_some();
     let instruction = if continuation {
         "Continue the already accepted work using its existing results and current dependencies. Report a meaningful new result or blocker when there is one; a completed inspection or bookkeeping step does not require another public reply. If nothing useful needs saying, finish quietly or return {\"decision\":\"pass\",\"reason\":\"brief operational reason\"}. Silence does not declare the underlying work complete. Do not repeat prior work, uncertain effects or already delivered statements."
+    } else if agent_wake {
+        "Agent-requested wake. Nobody newly spoke in Slack. Check what you are holding for this conversation (reminders, commitments, staged briefings or alerts). Reply directly if something needs attention now; if nothing useful needs saying, finish quietly or return {\"decision\":\"pass\",\"reason\":\"brief operational reason\"}."
     } else if ambient {
         "Read the room. Contribute only when useful and timely. Silence is normal; do not acknowledge merely to take a turn or repeat a settled point. Return exactly one final JSON object: {\"decision\":\"speak\",\"text\":\"your concise contribution\",\"reason\":\"brief operational reason\"} or {\"decision\":\"pass\",\"reason\":\"brief operational reason\"}. This optional participation convention is a prompt contract, not a special ACP capability."
     } else {
@@ -1127,6 +1130,7 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                 crate::huddles::turn_has_delivery(&store, input["job_id"].as_str().unwrap_or(""))?;
             if !ambient
                 && !continuation
+                && !agent_wake
                 && !huddle_delivery
                 && !retried_direct
                 && parse_decision(&output)
@@ -1164,7 +1168,7 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                 output = "The agent returned attachment content.".into();
             }
             output = crate::followup::capture(home, c, input, &output)?;
-            let quiet_continuation = (continuation || huddle_delivery || ambient)
+            let quiet_continuation = (continuation || agent_wake || huddle_delivery || ambient)
                 && (output.trim().is_empty()
                     || parse_decision(&output).is_ok_and(|d| d.decision == "pass"));
             if quiet_continuation
@@ -1185,6 +1189,7 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
             let mut d = if quiet_continuation
                 && ambient
                 && !continuation
+                && !agent_wake
                 && !huddle_delivery
                 && !output.trim().is_empty()
             {
@@ -1195,6 +1200,8 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                     text: String::new(),
                     reason: if huddle_delivery {
                         "Side-conversation delivery retained; no duplicate public reply"
+                    } else if agent_wake {
+                        "Wake checked; no new public reply"
                     } else if continuation {
                         "Accepted work inspected; no new public reply"
                     } else {
@@ -1430,7 +1437,7 @@ async fn steer_params(
         // source grant. Preserve the active work's original human authority.
         input["trigger"] = original["trigger"].clone();
         input["awareness_input"] = serde_json::to_value(&update.message)?;
-        for key in ["accepted_work_continuation", "work_handoff"] {
+        for key in ["accepted_work_continuation", "agent_wake", "work_handoff"] {
             if let Some(value) = original.get(key) {
                 input[key] = value.clone();
             }
@@ -1546,6 +1553,7 @@ fn context_tools_status(enabled: bool, http_supported: bool, session_resumed: bo
 pub fn optional_participation(c: &Config, input: &Value) -> bool {
     if c.participation != "ambient"
         || input.get("accepted_work_continuation").is_some()
+        || input.get("agent_wake").is_some()
         || input.get("work_handoff").is_some()
     {
         return false;
@@ -1686,7 +1694,7 @@ fn mode_details(loaded: &Value) -> Result<Value> {
 }
 
 fn mark_snapshot(block: &mut Value, context: &str, input: &Value, phase: &str) {
-    block["_meta"] = json!({"com.microsoft.amplifier.context-snapshot":{"version":1,"key":format!("slack:{context}"),"retainedText":json!({"phase":phase,"trigger":input["trigger"],"awareness_input":input.get("awareness_input"),"accepted_work_continuation":input.get("accepted_work_continuation"),"work_handoff":input.get("work_handoff")}).to_string()}});
+    block["_meta"] = json!({"com.microsoft.amplifier.context-snapshot":{"version":1,"key":format!("slack:{context}"),"retainedText":json!({"phase":phase,"trigger":input["trigger"],"awareness_input":input.get("awareness_input"),"accepted_work_continuation":input.get("accepted_work_continuation"),"agent_wake":input.get("agent_wake"),"work_handoff":input.get("work_handoff")}).to_string()}});
 }
 
 #[cfg(test)]

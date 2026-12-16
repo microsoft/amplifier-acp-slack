@@ -90,7 +90,7 @@ pub fn schedule(home: &Path, c: &Config, id: &str, seconds: i64, goal: &str) -> 
             json!({"scheduled":false,"reason":"The automatic continuation budget is exhausted. Further work needs a new request."}),
         );
     }
-    let unsettled:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.context=?1 AND j.status='pending' AND NOT json_extract(j.trigger,'$.bot')) OR EXISTS(SELECT 1 FROM steering_inputs WHERE target_job=?2 AND state IN ('offering','submitted','received','remoteQueued','unknown','notAccepted','failed','startedNewTurn','held'))",params![trigger.context(),id],|r|r.get(0))?;
+    let unsettled:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.context=?1 AND j.status='pending' AND NOT json_extract(j.trigger,'$.bot') AND j.id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)) OR EXISTS(SELECT 1 FROM steering_inputs WHERE target_job=?2 AND state IN ('offering','submitted','received','remoteQueued','unknown','notAccepted','failed','startedNewTurn','held'))",params![trigger.context(),id],|r|r.get(0))?;
     if unsettled {
         return Ok(
             json!({"scheduled":false,"reason":"No automatic follow-up was scheduled while newer input is waiting or its delivery is unresolved."}),

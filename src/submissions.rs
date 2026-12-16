@@ -111,7 +111,7 @@ pub fn prepare(
     let Some(job) = input["job_id"].as_str().filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if input.get("accepted_work_continuation").is_some() {
+    if input.get("accepted_work_continuation").is_some() || input.get("agent_wake").is_some() {
         return Ok(None);
     }
     if !profile(init) {

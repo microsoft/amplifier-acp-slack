@@ -187,6 +187,7 @@ async fn run(home: PathBuf, mut changes: tokio::sync::watch::Receiver<u64>) -> R
                         input["side_conversation"]=crate::huddles::projection(&store.lock().unwrap(),&c,&input)?;
                         if let Some(handoff)=crate::handoff::attach(&store.lock().unwrap(),&job,&driver::endpoint_key(&c))? { input["work_handoff"]=handoff; }
                         if let Some(followup)=crate::followup::input(&home,&job.id)? { input["accepted_work_continuation"]=followup; }
+                        if let Some(wake)=crate::wake::input(&home,&job.id)? { input["agent_wake"]=wake; }
                         if job.reconsidered { input["continuation_note"]=json!("An earlier response was withheld and was NOT posted to Slack. Other participants did not see that draft. Use work_handoff to re-evaluate unfinished work against the newest instruction. A status question alone does not cancel the original objective. Continue still-authorized steps, respecting cancellations and scope changes. Review the actual conversation and delivery receipts before deciding what to say; do not treat a private proposal as shared or agreed. Work may already have been performed: check its result instead of repeating actions. If that evidence is unavailable, say so."); }
                         input["participants_from_slack"]=serde_json::to_value(participants)?;
                         if c.context.enabled {
