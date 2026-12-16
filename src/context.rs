@@ -1281,7 +1281,9 @@ pub async fn mcp(
                     "inputSchema":{"type":"object","properties":{"after_seconds":{"type":"integer","minimum":0,"maximum":3600},"goal":{"type":"string","maxLength":2000}},"required":["after_seconds"],"additionalProperties":false},
                     "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
                 }));
-                if wake_active && wake_eligible(&grant) && authority.origin.is_some() {
+                // Keep active-turn tool lists identical across human and peer turns in
+                // the same conversation; wake eligibility and expiry are enforced on call.
+                if grant.thread.is_empty() && authority.origin.is_some() {
                     result["tools"]
                         .as_array_mut()
                         .unwrap()
