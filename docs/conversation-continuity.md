@@ -62,6 +62,7 @@ session setup/load supplies a short-lived HTTP MCP descriptor. The adapter expos
 `slack_context_list`, `slack_context_read`, `slack_context_search` and
 `slack_context_orientation` at
 `/context/mcp`. These tools cannot post messages or change Slack configuration.
+For top-level human turns, the latest grant also carries a 7-day wake-only window (at most one active per conversation, invalidated by configuration changes or revoked Slack membership) exposing only the idempotent out-of-band `wake({id, note})` tool after the 30-minute turn grant expires; all read/context/turn tools remain strictly bounded to the 30-minute window.
 Generic ACP agents can use them without adopting Constellation Instance's management API.
 
 For cross-experience retrieval, the optional `agent-instance.context/1` provider

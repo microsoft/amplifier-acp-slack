@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 const GRANT_LIFETIME_MS: i64 = 30 * 60 * 1000;
+const WAKE_GRANT_LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_MESSAGES: usize = 40;
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_LIST_PAGES: usize = 3;
@@ -112,16 +113,35 @@ fn timestamp(value: &str) -> bool {
         && value.bytes().filter(|b| *b == b'.').count() <= 1
 }
 
-fn grant_store(home: &Path) -> Result<Store> {
-    let store = Store::open(home)?;
+pub fn initialize(store: &Store) -> Result<()> {
     store.db.execute_batch(
         "CREATE TABLE IF NOT EXISTS context_grants(
             hash TEXT PRIMARY KEY,
             value TEXT NOT NULL,
-            expires_at INTEGER NOT NULL
+            expires_at INTEGER NOT NULL,
+            wake_expires_at INTEGER NOT NULL DEFAULT 0
          );",
     )?;
-    Ok(store)
+    let has_wake_expires: bool = store
+        .db
+        .prepare("PRAGMA table_info(context_grants)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|v| v.is_ok_and(|v| v == "wake_expires_at"));
+    if !has_wake_expires {
+        store.db.execute(
+            "ALTER TABLE context_grants ADD COLUMN wake_expires_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn wake_eligible(grant: &Grant) -> bool {
+    grant.job_id.is_some() && !grant.actor_bot && grant.thread.is_empty()
+}
+
+fn grant_store(home: &Path) -> Result<Store> {
+    Store::open(home)
 }
 
 fn grant_from_input(c: &Config, input: &Value) -> Result<Grant> {
@@ -157,44 +177,88 @@ fn grant_from_input(c: &Config, input: &Value) -> Result<Grant> {
 /// Only the digest is stored; neither audit records nor responses contain it.
 pub fn issue_grant(c: &Config, home: &Path, input: &Value) -> Result<String> {
     let grant = grant_from_input(c, input)?;
-    let store = grant_store(home)?;
-    store.db.execute(
-        "DELETE FROM context_grants WHERE expires_at<=?1",
-        [now_ms()],
-    )?;
+    let mut store = grant_store(home)?;
+    let now = now_ms();
+    let synthetic =
+        input.get("agent_wake").is_some() || input.get("accepted_work_continuation").is_some();
     let token = auth::random_token();
-    store.db.execute(
-        "INSERT INTO context_grants(hash,value,expires_at) VALUES(?1,?2,?3)",
+    let tx = store
+        .db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM context_grants WHERE expires_at<=?1 AND wake_expires_at<=?1",
+        [now],
+    )?;
+    let wake_expires = if wake_eligible(&grant) {
+        let existing_max: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(wake_expires_at),0) FROM context_grants WHERE wake_expires_at>?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.thread')=?3",
+                params![now, grant.channel, grant.thread],
+                |r| r.get(0),
+            )?;
+        // Synthetic wake/continuation turns inherit at most the remaining window from
+        // the last human turn, never extending the 7-day wake lifetime indefinitely.
+        let target = if synthetic {
+            existing_max.min(now + WAKE_GRANT_LIFETIME_MS)
+        } else {
+            now + WAKE_GRANT_LIFETIME_MS
+        };
+        if target > now {
+            // Keep at most one active wake window per conversation.
+            tx.execute(
+                "UPDATE context_grants SET wake_expires_at=0 WHERE wake_expires_at>0 AND json_extract(value,'$.channel')=?1 AND json_extract(value,'$.thread')=?2",
+                params![grant.channel, grant.thread],
+            )?;
+            target
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    tx.execute(
+        "INSERT INTO context_grants(hash,value,expires_at,wake_expires_at) VALUES(?1,?2,?3,?4)",
         params![
             auth::digest(&token),
             serde_json::to_string(&grant)?,
-            now_ms() + GRANT_LIFETIME_MS
+            now + GRANT_LIFETIME_MS,
+            wake_expires
         ],
     )?;
+    tx.commit()?;
     Ok(token)
 }
 
-fn load_grant(c: &Config, home: &Path, token: &str) -> ApiResult<Grant> {
+fn load_grant_scope(c: &Config, home: &Path, token: &str) -> ApiResult<(Grant, bool, bool)> {
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ApiError::unauthorized());
     }
     let store = grant_store(home)?;
-    let value: Option<String> = store
+    let now = now_ms();
+    let row: Option<(String, i64, i64)> = store
         .db
         .query_row(
-            "SELECT value FROM context_grants WHERE hash=?1 AND expires_at>?2",
-            params![auth::digest(token), now_ms()],
-            |row| row.get(0),
+            "SELECT value,expires_at,wake_expires_at FROM context_grants WHERE hash=?1 AND (expires_at>?2 OR wake_expires_at>?2)",
+            params![auth::digest(token), now],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let grant: Grant = serde_json::from_str(&value.ok_or_else(ApiError::unauthorized)?)
-        .map_err(|_| ApiError::unauthorized())?;
+    let (value, expires_at, wake_expires_at) = row.ok_or_else(ApiError::unauthorized)?;
+    let grant: Grant = serde_json::from_str(&value).map_err(|_| ApiError::unauthorized())?;
     if grant.adapter_id != c.id
         || grant.revision != c.revision
         || grant.team != c.slack.team_id
         || grant.bot_user != c.slack.bot_user_id
         || grant.configured_owner != c.context.owner_slack_user_id
     {
+        return Err(ApiError::unauthorized());
+    }
+    Ok((grant, expires_at > now, wake_expires_at > now))
+}
+
+fn load_grant(c: &Config, home: &Path, token: &str) -> ApiResult<Grant> {
+    let (grant, turn_active, _) = load_grant_scope(c, home, token)?;
+    if !turn_active {
         return Err(ApiError::unauthorized());
     }
     Ok(grant)
@@ -1135,7 +1199,7 @@ pub async fn mcp(
         .ok_or_else(ApiError::unauthorized)?;
     let config = state.instance_config();
     enabled(&config)?;
-    let grant = load_grant(&config, &state.home, token)?;
+    let (grant, turn_active, wake_active) = load_grant_scope(&config, &state.home, token)?;
     let slack = SlackReader::new(&config, &state.home)?;
     // Even initialize and tools/list must fail if the granting audience changed.
     let authority = tokio::time::timeout(
@@ -1171,6 +1235,13 @@ pub async fn mcp(
         }
         "ping" => Ok(rpc(id, json!({}))),
         "tools/list" => {
+            if !turn_active {
+                let mut tools = Vec::new();
+                if wake_active && wake_eligible(&grant) && authority.origin.is_some() {
+                    tools.push(crate::wake::tool());
+                }
+                return Ok(rpc(id, json!({"tools": tools})));
+            }
             let mut result = mcp_tools();
             if grant.job_id.is_some()
                 && authority.origin.as_ref().is_some_and(|c| !c.direct)
@@ -1210,6 +1281,14 @@ pub async fn mcp(
                     "inputSchema":{"type":"object","properties":{"after_seconds":{"type":"integer","minimum":0,"maximum":3600},"goal":{"type":"string","maxLength":2000}},"required":["after_seconds"],"additionalProperties":false},
                     "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}
                 }));
+                // Keep active-turn tool lists identical across human and peer turns in
+                // the same conversation; wake eligibility and expiry are enforced on call.
+                if grant.thread.is_empty() && authority.origin.is_some() {
+                    result["tools"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(crate::wake::tool());
+                }
             }
             if authority.owner && authority.origin.as_ref().is_some_and(|c| c.direct) {
                 for (name, description) in [
@@ -1251,6 +1330,40 @@ pub async fn mcp(
             Ok(rpc(id, result))
         }
         "tools/call" => {
+            if body["params"]["name"] == "wake" {
+                if !wake_active || !wake_eligible(&grant) || authority.origin.is_none() {
+                    return Err(ApiError::forbidden());
+                }
+                let args = &body["params"]["arguments"];
+                if args
+                    .as_object()
+                    .is_none_or(|o| o.keys().any(|k| !["id", "note"].contains(&k.as_str())))
+                    || args["id"].as_str().is_none()
+                    || args.get("note").is_some_and(|n| !n.is_string())
+                {
+                    return Ok(rpc_error(id, -32602, "Invalid wake arguments"));
+                }
+                let value = crate::wake::request(
+                    &state.home,
+                    &config,
+                    &grant.channel,
+                    &grant.thread,
+                    grant.job_id.as_deref().unwrap_or(""),
+                    args["id"].as_str().unwrap_or(""),
+                    args.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+                )?;
+                return Ok(rpc(
+                    id,
+                    json!({
+                        "content": [{"type": "text", "text": value.to_string()}],
+                        "isError": value["queued"] != true,
+                        "structuredContent": value
+                    }),
+                ));
+            }
+            if !turn_active {
+                return Err(ApiError::unauthorized());
+            }
             if let Some(name) = body["params"]["name"]
                 .as_str()
                 .filter(|n| n.starts_with("slack_huddle_"))

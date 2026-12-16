@@ -30,6 +30,7 @@ pub fn not_forwarded(init: &Value, error: &Value, offer: Option<&Value>, session
 pub fn applies(c: &Config, input: &Value) -> bool {
     c.participation == "ambient"
         && input.get("accepted_work_continuation").is_none()
+        && input.get("agent_wake").is_none()
         && input["orientation"]["conversation_kind"] != "direct"
         && !input["conversation"]["channel"]
             .as_str()

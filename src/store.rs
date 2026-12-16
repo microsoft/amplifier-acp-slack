@@ -101,6 +101,8 @@ impl Store {
         crate::public_speech::initialize(&store)?;
         crate::huddles::initialize(&store)?;
         crate::owner_message::initialize(&store)?;
+        crate::context::initialize(&store)?;
+        crate::wake::initialize(&store)?;
         Ok(store)
     }
     pub fn recover(&mut self) -> Result<()> {
@@ -331,6 +333,8 @@ impl Store {
         if wake && !m.bot {
             tx.execute("UPDATE jobs SET status='superseded',note='A new human message superseded the scheduled continuation' WHERE context=?1 AND status='pending' AND id IN (SELECT child FROM followups)",[&ctx])?;
             tx.execute("UPDATE followups SET status='cancelled' WHERE parent IN (SELECT id FROM jobs WHERE context=?1) AND status IN ('proposed','queued')",[&ctx])?;
+            tx.execute("UPDATE wakes SET queued=0,reason='Superseded by newer human message' WHERE context=?1 AND queued=1 AND job_id IN (SELECT id FROM jobs WHERE context=?1 AND status='pending')",[&ctx])?;
+            tx.execute("UPDATE jobs SET status='superseded',note='A new human message superseded the pending wake' WHERE context=?1 AND status='pending' AND id IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)",[&ctx])?;
         }
         if wake && !m.deleted {
             let busy: Option<String> = tx
@@ -374,7 +378,7 @@ impl Store {
             } else {
                 let existing: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM jobs WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL)",
+                    "SELECT id FROM jobs WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL) AND id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)",
                     [&ctx],
                     |r| r.get(0),
                 )
@@ -476,7 +480,7 @@ impl Store {
         // Backfill and messages received while fetching are folded into one
         // snapshot before the model starts. Later events get their own turn.
         let queued_input: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM steering_inputs WHERE input_id=?1) OR EXISTS(SELECT 1 FROM followups WHERE child=?1)",
+            "SELECT EXISTS(SELECT 1 FROM steering_inputs WHERE input_id=?1) OR EXISTS(SELECT 1 FROM followups WHERE child=?1) OR EXISTS(SELECT 1 FROM wakes WHERE job_id=?1)",
             [&job.id],
             |r| r.get(0),
         )?;
@@ -486,7 +490,7 @@ impl Store {
             self
             .db
             .query_row(
-                "SELECT trigger,note FROM jobs WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL)",
+                "SELECT trigger,note FROM jobs WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL) AND id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)",
                 [&job.context],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -495,7 +499,7 @@ impl Store {
         if let Some((p, note)) = pending {
             job.trigger = serde_json::from_str(&p)?;
             job.reconsidered |= note.starts_with("Reconsider");
-            self.db.execute("UPDATE jobs SET status='superseded',note='Coalesced into the current turn' WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL)",[&job.context])?;
+            self.db.execute("UPDATE jobs SET status='superseded',note='Coalesced into the current turn' WHERE context=?1 AND status='pending' AND id NOT IN (SELECT input_id FROM steering_inputs) AND id NOT IN (SELECT child FROM followups WHERE child IS NOT NULL) AND id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)",[&job.context])?;
         }
         job.version = self.db.query_row(
             "SELECT version FROM contexts WHERE id=?1",
@@ -836,8 +840,8 @@ impl Store {
 fn schedule_reconsider(db: &Connection, m: &Message) -> Result<()> {
     // A newer message normally queued the next job before the old draft was
     // withheld. Preserve its newer trigger and attach the delivery notice to it.
-    db.execute("UPDATE jobs SET note='Reconsider the latest conversation; an earlier response was not delivered. Check work already performed before repeating actions.' WHERE context=?1 AND status='pending'",[m.context()])?;
-    db.execute("INSERT INTO jobs(id,context,trigger,status,created,updated,note) SELECT ?1,?2,?3,'pending',?4,?4,'Reconsider the latest conversation; an earlier turn may already have performed work. Do not repeat actions without checking the existing result.' WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE context=?2 AND status IN ('pending','running'))",params![Uuid::new_v4().to_string(),m.context(),serde_json::to_string(m)?,now_ms()])?;
+    db.execute("UPDATE jobs SET note='Reconsider the latest conversation; an earlier response was not delivered. Check work already performed before repeating actions.' WHERE context=?1 AND status='pending' AND id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL)",[m.context()])?;
+    db.execute("INSERT INTO jobs(id,context,trigger,status,created,updated,note) SELECT ?1,?2,?3,'pending',?4,?4,'Reconsider the latest conversation; an earlier turn may already have performed work. Do not repeat actions without checking the existing result.' WHERE NOT EXISTS(SELECT 1 FROM jobs WHERE context=?2 AND status IN ('pending','running') AND id NOT IN (SELECT job_id FROM wakes WHERE job_id IS NOT NULL))",params![Uuid::new_v4().to_string(),m.context(),serde_json::to_string(m)?,now_ms()])?;
     Ok(())
 }
 
