@@ -66,7 +66,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/app.css", get(style))
         .route("/healthz", get(|| async { Json(json!({"ok":true})) }))
         .route("/context/v1/query", post(crate::context::query))
-        .route("/context/mcp", post(crate::context::mcp))
+        // JSON may escape every UTF-8 byte as six ASCII bytes. Keep the global
+        // management limit unchanged while admitting a full 2 MiB artifact.
+        .route(
+            "/context/mcp",
+            post(crate::context::mcp).layer(DefaultBodyLimit::max(
+                6 * crate::artifacts::MAX_BYTES + 65536,
+            )),
+        )
+        .route("/artifacts/{token}", get(crate::artifacts::get))
         .route("/certificate/root.crt", get(certificate))
         .route("/api/v1/auth/login", post(auth::login))
         .route(
@@ -213,16 +221,23 @@ async fn security_headers(
             return ApiError::forbidden().into_response();
         }
     }
+    let artifact_preview = request.uri().path().starts_with("/artifacts/");
     let mut response = next.run(request).await;
     let csp = format!(
         "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' {}",
         state.instance_config().server.embed_origins.join(" ")
     );
     let h = response.headers_mut();
-    h.insert("content-security-policy", csp.parse().unwrap());
+    // Artifact handlers supply a stricter sandbox CSP and private-cache policy.
+    // Do not replace it with the management application's same-origin policy.
+    if !artifact_preview || !h.contains_key("content-security-policy") {
+        h.insert("content-security-policy", csp.parse().unwrap());
+    }
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
-    h.insert("cache-control", "no-store".parse().unwrap());
+    if !artifact_preview || !h.contains_key("cache-control") {
+        h.insert("cache-control", "no-store".parse().unwrap());
+    }
     response
 }
 async fn config_get(
