@@ -189,7 +189,7 @@ def managed_roundtrip(package,result):
   assert value['schema']=='com.microsoft.amplifier.slack-native-status/1' and value['state']=='ready'
   assert value['id']==identity and exact_path_identity(value['home'],home) and exact_path_identity(value['executable'],installed)
   assert value['request_current'] is True and value['profile_matches'] is True and value['launch_observed'] is True
-  assert value['autostart'] is False and value['pid']==value['process_identity']['pid']
+  assert value['autostart'] is True and value['restart_on_failure'] is True and value['pid']==value['process_identity']['pid']
   assert value['service']==service and len(value['process_identity'])>=3
   return value['process_identity']
  def protected():

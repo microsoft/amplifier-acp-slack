@@ -689,6 +689,7 @@ fn managed_worker(home: &Path, plan: &str, request: &str) -> Result<ManagedWorke
         cwd: folder,
         description: "Constellation Slack one-shot updater".into(),
         autostart: false,
+        restart_on_failure: false,
     };
     Ok(ManagedWorker {
         home,
@@ -1372,6 +1373,7 @@ mod tests {
         config::private_write(&helper, SCRIPT).unwrap();
         let binding = managed_worker(&home, &plan, &request).unwrap();
         assert!(!binding.profile.autostart);
+        assert!(!binding.profile.restart_on_failure);
         assert_eq!(binding.profile.executable, python.canonicalize().unwrap());
         assert_eq!(binding.profile.args[6], plan);
         assert_eq!(binding.profile.args[7], request);

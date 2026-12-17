@@ -59,6 +59,29 @@ pub fn is_managed(home: &Path) -> Result<bool> {
     Ok(optional(&home.join("native-installation.json"))?
         .is_some_and(|v| v["manager_owner"] == OWNER))
 }
+/// Configured autostart policy for this managed installation: preserves an existing
+/// enrollment's recorded setting so in-place upgrades and rollbacks remain compatible,
+/// and defaults fresh enrollments to `(autostart: true, restart_on_failure: true)`.
+fn desired_startup_policy(home: &Path) -> Result<(bool, bool)> {
+    match optional(&home.join("native-manager/enrollment.json"))? {
+        Some(enrolled) => {
+            let autostart = enrolled["profile"]["autostart"]
+                .as_bool()
+                .context("Invalid native manager enrollment autostart")?;
+            let restart_on_failure = match enrolled["profile"].get("restart_on_failure") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .context("Invalid native manager enrollment restart_on_failure")?,
+            };
+            Ok((autostart, restart_on_failure))
+        }
+        None => Ok((true, true)),
+    }
+}
+pub fn autostart_configured(home: &Path) -> Result<bool> {
+    Ok(desired_startup_policy(home)?.0)
+}
 fn binding(home: &Path, update: Option<UpdateLaunch>) -> Result<Binding> {
     let home = home.canonicalize()?;
     platform::validate_private_directory(&home)?;
@@ -114,6 +137,7 @@ fn binding(home: &Path, update: Option<UpdateLaunch>) -> Result<Binding> {
         "Installed executable changed"
     );
     let binary_sha256 = format!("{:x}", Sha256::digest(fs::read(&executable)?));
+    let (autostart, restart_on_failure) = desired_startup_policy(&home)?;
     let profile = Registration {
         executable,
         args: vec![
@@ -123,7 +147,8 @@ fn binding(home: &Path, update: Option<UpdateLaunch>) -> Result<Binding> {
         ],
         cwd: home.clone(),
         description: "Constellation Slack Connector".into(),
-        autostart: false,
+        autostart,
+        restart_on_failure,
     };
     Ok(Binding {
         id: c.id,
@@ -336,7 +361,7 @@ impl Manager for Native {
         })
     }
     fn process_matches(&self, process: &Value) -> Result<bool> {
-        platform::process::matches(process)
+        owned_process_matches(process)
     }
     fn process_relationship(
         &self,
@@ -650,7 +675,7 @@ fn ready_generation(
     }
 }
 fn status_base(b: &Binding, request: Option<&Value>) -> Value {
-    json!({"schema":"com.microsoft.amplifier.slack-native-status/1","id":b.id,"home":b.home,"state":"not_registered","launch_observed":false,"request_current":false,"executable":b.profile.executable,"profile_matches":false,"autostart":false,"startup_change_supported":false,"request":request.map(|r|json!({"request_id":r["request_id"],"phase":r["phase"]})),"service":b.service})
+    json!({"schema":"com.microsoft.amplifier.slack-native-status/1","id":b.id,"home":b.home,"state":"not_registered","launch_observed":false,"request_current":false,"executable":b.profile.executable,"profile_matches":false,"autostart":b.profile.autostart,"restart_on_failure":b.profile.restart_on_failure,"startup_change_supported":false,"request":request.map(|r|json!({"request_id":r["request_id"],"phase":r["phase"]})),"service":b.service})
 }
 async fn status_with(m: &impl Manager, b: &Binding) -> Result<Value> {
     let request = active_request(&b.home)?;
@@ -831,33 +856,134 @@ fn launch_request_is_current(initial: &Value, current: &Value) -> bool {
     }
     expected == *current
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchDisposition {
+    Run {
+        runtime_allowed: bool,
+    },
+    /// Deliberately fenced (explicit stop/retire or no active dispatched launch).
+    /// Exit 0 so KeepAlive / Restart=on-failure does not respawn in a loop.
+    FencedStop,
+}
+
+fn different_boot(prior: &Value, current: &Value) -> bool {
+    if let (Some(a), Some(b)) = (
+        prior.get("boot_id").and_then(Value::as_str),
+        current.get("boot_id").and_then(Value::as_str),
+    ) {
+        return a != b;
+    }
+    if let (Some(a_sec), Some(a_usec), Some(b_sec), Some(b_usec)) = (
+        prior.get("boot_seconds").and_then(Value::as_str),
+        prior.get("boot_microseconds").and_then(Value::as_str),
+        current.get("boot_seconds").and_then(Value::as_str),
+        current.get("boot_microseconds").and_then(Value::as_str),
+    ) {
+        return a_sec != b_sec || a_usec != b_usec;
+    }
+    false
+}
+
+fn owned_process_matches(prior: &Value) -> Result<bool> {
+    if let Some(current) = platform::process::identity(std::process::id())?
+        && different_boot(prior, &current)
+    {
+        return Ok(false);
+    }
+    match platform::process::matches(prior) {
+        Ok(alive) => Ok(alive),
+        Err(error) => {
+            #[cfg(unix)]
+            if let Some(pid) = prior.get("pid").and_then(Value::as_u64)
+                && let Ok(pid) = i32::try_from(pid)
+                && pid > 0
+                && unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            {
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            if error.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    io.kind() == std::io::ErrorKind::PermissionDenied
+                        || io.raw_os_error() == Some(5)
+                })
+            }) {
+                return Ok(false);
+            }
+            Err(error)
+        }
+    }
+}
+
 /// Called after the server acquires service.lock, before opening mutable state.
-pub fn validate_launch(home: &Path) -> Result<bool> {
-    let r = active_request(home)?.context("No native manager launch owns this service")?;
-    ensure!(
-        matches!(
-            r["phase"].as_str(),
-            Some("start_intent" | "accepted" | "unknown" | "ready")
-        ),
-        "Native manager launch was not dispatched"
-    );
+pub fn validate_launch(home: &Path) -> Result<LaunchDisposition> {
+    let process =
+        platform::process::identity(std::process::id())?.context("Service identity unavailable")?;
+    validate_launch_for_process(
+        home,
+        &std::env::current_exe()?,
+        &process,
+        owned_process_matches,
+    )
+}
+
+fn validate_launch_for_process(
+    home: &Path,
+    current_exe: &Path,
+    process: &Value,
+    prior_alive: impl FnOnce(&Value) -> Result<bool>,
+) -> Result<LaunchDisposition> {
+    let Some(r) = active_request(home)? else {
+        return Ok(LaunchDisposition::FencedStop);
+    };
+    let dispatched = matches!(
+        r["phase"].as_str(),
+        Some("start_intent" | "accepted" | "ready")
+    ) || (r["phase"] == "unknown" && r["outcome"]["boundary"] == "start");
+    if !dispatched {
+        return Ok(LaunchDisposition::FencedStop);
+    }
     let control_before = active_control(home)?;
-    ensure!(
-        !control_before
-            .as_ref()
-            .is_some_and(|c| c["start_request_id"] == r["request_id"] && c["phase"] != "refused"),
-        "Native launch was fenced by an explicit lifecycle control"
-    );
+    if control_before
+        .as_ref()
+        .is_some_and(|c| c["start_request_id"] == r["request_id"] && c["phase"] != "refused")
+    {
+        return Ok(LaunchDisposition::FencedStop);
+    }
     let expected: Binding = serde_json::from_value(r["binding"].clone())?;
     ensure!(
         binding(home, expected.update.clone())? == expected,
         "Native launch installation changed"
     );
     ensure!(
-        std::env::current_exe()?.canonicalize()? == expected.profile.executable.canonicalize()?,
+        current_exe.canonicalize()? == expected.profile.executable.canonicalize()?,
         "Native launch executable path changed"
     );
-    let allowed = if let Some(u) = &expected.update {
+    let receipt = json!({"request_id":r["request_id"],"binding":expected,"process":process});
+    let path = home.join("native-manager/requests").join(format!(
+        "{}.launched.json",
+        r["request_id"].as_str().context("Missing request")?
+    ));
+    let prior = optional(&path)?;
+    let steady_state_recovery = prior.as_ref().is_some_and(|existing| *existing != receipt);
+    let runtime_allowed = if steady_state_recovery {
+        let prior = prior.as_ref().expect("checked above");
+        ensure!(
+            r["phase"] == "ready",
+            "Unsettled native start cannot recover automatically"
+        );
+        ensure!(
+            prior["request_id"] == r["request_id"] && prior["binding"] == json!(&expected),
+            "Recorded native launch witness does not match current binding"
+        );
+        ensure!(
+            different_boot(&prior["process"], process) || !prior_alive(&prior["process"])?,
+            "Previous owned service generation is still alive"
+        );
+        // Preserve UI-only recovery mode when an interrupted update blocks the Slack runtime.
+        native_update::validate_launch_intent(home, None, None)?
+    } else if let Some(u) = &expected.update {
         native_update::validate_launch_intent(home, Some(&u.plan), Some(&u.nonce))?
     } else {
         native_update::validate_launch_intent(home, None, None)?
@@ -869,22 +995,12 @@ pub fn validate_launch(home: &Path) -> Result<bool> {
             && active_control(home)? == control_before,
         "Native manager launch was superseded"
     );
-    let process =
-        platform::process::identity(std::process::id())?.context("Service identity unavailable")?;
-    let receipt = json!({"request_id":r["request_id"],"binding":expected,"process":process});
-    let path = home.join("native-manager/requests").join(format!(
-        "{}.launched.json",
-        r["request_id"].as_str().context("Missing request")?
-    ));
-    if let Some(prior) = optional(&path)? {
-        ensure!(
-            prior == receipt,
-            "This native start already launched another process"
-        );
-    } else {
+    if steady_state_recovery {
+        write(&path, &receipt)?;
+    } else if prior.is_none() {
         platform::private_create(&path, &serde_json::to_vec_pretty(&receipt)?)?;
     }
-    Ok(allowed)
+    Ok(LaunchDisposition::Run { runtime_allowed })
 }
 
 #[cfg(test)]
@@ -1122,13 +1238,25 @@ fn control_with_authority(
         );
     }
     if !inactive(&snapshot) {
-        let witness = witness_process(&b.home, &request)?
-            .context("No exact owned launch generation; no stop dispatched")?;
-        ensure!(
-            m.process_matches(&witness)?
-                && m.process_relationship(b, &snapshot, &witness)?.is_some(),
-            "Current service generation is not the owned launch"
-        );
+        let backoff_stop = action == "stop"
+            && installation::is_restart_backoff(&snapshot)
+            && snapshot["processes"].as_array().is_some_and(Vec::is_empty);
+        if backoff_stop {
+            if let Some(witness) = &process {
+                ensure!(
+                    !m.process_matches(witness)?,
+                    "Owned service generation remains alive during restart backoff"
+                );
+            }
+        } else {
+            let witness = witness_process(&b.home, &request)?
+                .context("No exact owned launch generation; no stop dispatched")?;
+            ensure!(
+                m.process_matches(&witness)?
+                    && m.process_relationship(b, &snapshot, &witness)?.is_some(),
+                "Current service generation is not the owned launch"
+            );
+        }
     }
     platform::private_dir(&b.home.join("native-manager/controls"))?;
     let mut r = json!({"schema":1,"request_id":id,"action":action,"binding":b,"start_request_id":request["request_id"],"phase":"intent","dispatch_outcome":"unconfirmed","before":snapshot,"process_identity":process,"process_absent":false,"update_plan":update_stop.map(|j|j["id"].clone())});
@@ -1594,5 +1722,263 @@ mod tests {
             .is_none()
         );
         assert_eq!(count, 16);
+    }
+    #[test]
+    fn steady_state_recovery_refreshes_witness_only_when_ready_dead_and_unfenced() {
+        let (_t, b, m) = fixture();
+        assert!(b.profile.autostart);
+        assert!(b.profile.restart_on_failure);
+        assert!(autostart_configured(&b.home).unwrap());
+        let status = status_base(&b, None);
+        assert_eq!(status["autostart"], true);
+        assert_eq!(status["restart_on_failure"], true);
+
+        let mut r = started(&b, &m);
+        let first = ready(&b, &m, &mut r);
+        let second = json!({"pid": 9001, "creation_time": 9001});
+
+        // If the prior process is still alive, steady-state recovery refuses.
+        assert!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &second, |_| Ok(true))
+                .is_err()
+        );
+        assert_eq!(witness_process(&b.home, &r).unwrap().unwrap(), first);
+
+        // If the start request never reached ready, steady-state recovery refuses.
+        r["phase"] = json!("accepted");
+        save_request(&b.home, &r).unwrap();
+        assert!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &second, |_| Ok(false))
+                .is_err()
+        );
+        r["phase"] = json!("ready");
+        save_request(&b.home, &r).unwrap();
+
+        // When ready, unfenced, no blocking update, and prior is dead: recovery refreshes witness.
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &second, |_| Ok(false))
+                .unwrap(),
+            LaunchDisposition::Run {
+                runtime_allowed: true
+            }
+        );
+        assert_eq!(witness_process(&b.home, &r).unwrap().unwrap(), second);
+
+        // Post-settled-update launch (binding.update is Some) recovers with valid settled plan.json.
+        let plan = Uuid::new_v4().to_string();
+        let nonce = Uuid::new_v4().to_string();
+        let updated_binding = binding(
+            &b.home,
+            Some(UpdateLaunch {
+                plan: plan.clone(),
+                nonce,
+            }),
+        )
+        .unwrap();
+        r["binding"] = json!(&updated_binding);
+        save_request(&b.home, &r).unwrap();
+        let updated_witness =
+            json!({"request_id": r["request_id"], "binding": updated_binding, "process": second});
+        write(
+            &b.home.join("native-manager/requests").join(format!(
+                "{}.launched.json",
+                r["request_id"].as_str().unwrap()
+            )),
+            &updated_witness,
+        )
+        .unwrap();
+        let update_dir = b.home.join("native-updates").join(&plan);
+        platform::private_create_dir(&b.home.join("native-updates")).unwrap();
+        platform::private_create_dir(&update_dir).unwrap();
+        write(
+            &b.home.join("native-updates/active.json"),
+            &json!({"id": plan}),
+        )
+        .unwrap();
+        // Blocking valid plan.json (verifying) keeps management/recovery UI reachable without Slack runtime.
+        write(
+            &update_dir.join("plan.json"),
+            &json!({"schema": 1, "id": plan, "action": "apply", "state": "verifying"}),
+        )
+        .unwrap();
+        assert!(native_update::blocks(&b.home));
+        let third = json!({"pid": 9002, "creation_time": 9002});
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &third, |_| Ok(false))
+                .unwrap(),
+            LaunchDisposition::Run {
+                runtime_allowed: false
+            }
+        );
+        assert_eq!(witness_process(&b.home, &r).unwrap().unwrap(), third);
+
+        // Once the valid plan.json settles to succeeded, steady-state recovery resumes full runtime.
+        write(
+            &update_dir.join("plan.json"),
+            &json!({"schema": 1, "id": plan, "action": "apply", "state": "succeeded"}),
+        )
+        .unwrap();
+        assert!(!native_update::blocks(&b.home));
+        let fourth = json!({"pid": 9003, "creation_time": 9003});
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &fourth, |_| Ok(false))
+                .unwrap(),
+            LaunchDisposition::Run {
+                runtime_allowed: true
+            }
+        );
+        assert_eq!(witness_process(&b.home, &r).unwrap().unwrap(), fourth);
+
+        // Explicit stop control fences recovery with FencedStop (exit 0) so KeepAlive never loops.
+        let stop_id = Uuid::new_v4();
+        platform::private_dir(&b.home.join("native-manager/controls")).unwrap();
+        save_control(
+            &b,
+            &json!({"schema":1,"request_id":stop_id,"action":"stop","binding":b,"start_request_id":r["request_id"],"phase":"inactive"}),
+        )
+        .unwrap();
+        write(
+            &b.home.join("native-manager/control.json"),
+            &json!({"request_id": stop_id}),
+        )
+        .unwrap();
+        let fifth = json!({"pid": 9004, "creation_time": 9004});
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &fifth, |_| Ok(false))
+                .unwrap(),
+            LaunchDisposition::FencedStop
+        );
+        assert_eq!(witness_process(&b.home, &r).unwrap().unwrap(), fourth);
+
+        // An unknown registration outcome (never dispatched a start) returns FencedStop
+        // and creates no launch witness.
+        let reg_id = Uuid::new_v4().to_string();
+        let reg_req = json!({
+            "schema": 1,
+            "request_id": reg_id,
+            "binding": b,
+            "phase": "unknown",
+            "outcome": {"boundary": "registration", "detail": "unconfirmed"}
+        });
+        save_request(&b.home, &reg_req).unwrap();
+        write(
+            &b.home.join("native-manager/active.json"),
+            &json!({"request_id": reg_id}),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &fifth, |_| Ok(false))
+                .unwrap(),
+            LaunchDisposition::FencedStop
+        );
+        assert!(witness_process(&b.home, &reg_req).unwrap().is_none());
+    }
+    #[test]
+    fn legacy_autostart_false_enrollment_is_preserved_across_upgrade_and_lifecycle() {
+        let (_t, mut b, m) = fixture();
+        b.profile.autostart = false;
+        b.profile.restart_on_failure = false;
+        // Write a legacy v0.18.4 enrollment.json without restart_on_failure.
+        write(
+            &b.home.join("native-manager/enrollment.json"),
+            &json!({
+                "schema": 1,
+                "id": b.id,
+                "home": b.home,
+                "service": b.service,
+                "profile": {
+                    "executable": b.profile.executable,
+                    "args": b.profile.args,
+                    "cwd": b.profile.cwd,
+                    "description": b.profile.description,
+                    "autostart": false
+                }
+            }),
+        )
+        .unwrap();
+        let loaded = binding(&b.home, None).unwrap();
+        assert!(!loaded.profile.autostart);
+        assert!(!loaded.profile.restart_on_failure);
+        assert!(!autostart_configured(&b.home).unwrap());
+        assert_eq!(loaded, b);
+        assert!(enrollment_matches(&loaded).unwrap());
+        m.present.set(true);
+        let mut r = admit(&m, &loaded, &Uuid::new_v4().to_string()).unwrap();
+        ready(&loaded, &m, &mut r);
+        let stopped = control_with(&m, &loaded, Uuid::new_v4(), "stop").unwrap();
+        assert_eq!(stopped["state"], "inactive");
+        assert_eq!(stopped["autostart"], false);
+        assert_eq!(stopped["restart_on_failure"], false);
+        let retired = control_with(&m, &loaded, Uuid::new_v4(), "retire").unwrap();
+        assert_eq!(retired["state"], "retired");
+    }
+    #[test]
+    fn cross_boot_and_foreign_uid_witness_are_treated_as_dead() {
+        assert!(different_boot(
+            &json!({"boot_id": "boot-a"}),
+            &json!({"boot_id": "boot-b"})
+        ));
+        assert!(!different_boot(
+            &json!({"boot_id": "boot-a"}),
+            &json!({"boot_id": "boot-a"})
+        ));
+        assert!(different_boot(
+            &json!({"boot_seconds": "100", "boot_microseconds": "1"}),
+            &json!({"boot_seconds": "200", "boot_microseconds": "1"})
+        ));
+        // A different boot witness recovers even if prior_alive would fail or say true.
+        let (_t, b, m) = fixture();
+        let mut r = started(&b, &m);
+        ready(&b, &m, &mut r);
+        let old_boot = json!({"pid": 1, "boot_seconds": "1", "boot_microseconds": "0"});
+        write(
+            &b.home.join("native-manager/requests").join(format!(
+                "{}.launched.json",
+                r["request_id"].as_str().unwrap()
+            )),
+            &json!({"request_id": r["request_id"], "binding": b, "process": old_boot}),
+        )
+        .unwrap();
+        let new_boot = json!({"pid": 4242, "boot_seconds": "9999", "boot_microseconds": "0"});
+        assert_eq!(
+            validate_launch_for_process(&b.home, &b.profile.executable, &new_boot, |_| {
+                anyhow::bail!("prior_alive should not be called across different boots")
+            })
+            .unwrap(),
+            LaunchDisposition::Run {
+                runtime_allowed: true
+            }
+        );
+        #[cfg(target_os = "macos")]
+        {
+            // Real macOS PID 1 (launchd, owned by root) triggers EPERM in proc_pidinfo.
+            let current = platform::process::identity(std::process::id())
+                .unwrap()
+                .unwrap();
+            let mut stale_pid1 = current.clone();
+            stale_pid1["pid"] = json!(1);
+            assert!(!owned_process_matches(&stale_pid1).unwrap());
+        }
+    }
+    #[test]
+    fn stop_is_allowed_during_restart_backoff_when_no_owned_process_remains() {
+        for backoff_native in [
+            json!({"ActiveState": "activating", "SubState": "auto-restart"}),
+            json!({"properties": {"state": "spawn scheduled"}}),
+        ] {
+            let (_t, b, m) = fixture();
+            let mut r = started(&b, &m);
+            let _process = ready(&b, &m, &mut r);
+            *m.snapshot.borrow_mut() = json!({
+                "active": null,
+                "transitioning": true,
+                "processes": [],
+                "matches": true,
+                "native": backoff_native
+            });
+            let result = control_with(&m, &b, Uuid::new_v4(), "stop").unwrap();
+            assert_eq!(result["state"], "inactive");
+            assert_eq!(m.stops.get(), 1);
+        }
     }
 }
