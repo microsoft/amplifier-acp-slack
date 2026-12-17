@@ -94,6 +94,7 @@ impl Store {
             }
         }
         crate::file_reply::initialize(&store)?;
+        crate::artifacts::initialize(&store)?;
         crate::permissions::initialize(&store)?;
         crate::followup::initialize(&store)?;
         crate::handoff::initialize(&store)?;

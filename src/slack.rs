@@ -145,6 +145,58 @@ impl Slack {
     pub fn media_readiness(&self, c: &Config) -> Value {
         media_readiness(c, self.granted_scopes.lock().unwrap().as_deref())
     }
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.granted_scopes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|scopes| scopes.iter().any(|s| s == scope))
+    }
+    /// One attempt only. A transport failure may have created a Canvas.
+    pub async fn create_canvas(
+        &self,
+        title: &str,
+        markdown: &str,
+        team: &str,
+    ) -> std::result::Result<(String, Option<String>), ApiError> {
+        let data = self
+            .call(
+                "canvases.create",
+                json!({
+                    "title":title,"document_content":{"type":"markdown","markdown":markdown}
+                }),
+                false,
+            )
+            .await?;
+        let canvas = &data["canvas"];
+        let id = canvas["id"]
+            .as_str()
+            .filter(|id| {
+                id.starts_with('F')
+                    && id.len() <= 80
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .ok_or(ApiError::Uncertain)?
+            .to_owned();
+        let url = canvas["url"]
+            .as_str()
+            .or_else(|| canvas["permalink"].as_str())
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url
+                        .host_str()
+                        .is_some_and(|host| host.ends_with(".slack.com"))
+            })
+            .map(String::from)
+            .or_else(|| {
+                self.workspace_url()
+                    .map(|base| format!("{}/docs/{team}/{id}", base.trim_end_matches('/')))
+            });
+        Ok((id, url))
+    }
     pub async fn verify(&self, c: &Config) -> Result<()> {
         let d = self
             .call("auth.test", json!({}), false)
@@ -1256,6 +1308,7 @@ pub fn media_readiness(c: &Config, scopes: Option<&[String]>) -> Value {
       "granted_scopes":scopes,"missing_scopes":(["files:read","files:write"].into_iter().filter(|s| !has(s)).collect::<Vec<_>>()),
       "incoming":{"enabled":c.media.incoming,"permitted":has("files:read")},
       "outgoing":{"enabled":c.media.outgoing,"permitted":has("files:write")},
+      "canvases":{"optional":true,"scope":"canvases:write","permitted":has("canvases:write")},
       "ready":has("files:read") && has("files:write"),
       "settings_url":if c.slack.app_id.is_empty(){"https://api.slack.com/apps".into()}else{format!("https://api.slack.com/apps/{}/oauth",c.slack.app_id)},
       "note":if scopes.is_none(){"Slack did not return its granted scopes. Verify again; the manifest alone does not confirm access."}else if has("files:read") && has("files:write") && c.media.incoming && c.media.outgoing {"Files and images are ready."}else if has("files:read") && has("files:write"){"File access is available; this connection's attachment settings still apply."}else{"Add the missing Bot Token Scopes in OAuth & Permissions, then reinstall this existing app to the workspace. Recheck permissions afterward; creating a new app is unnecessary."}})
