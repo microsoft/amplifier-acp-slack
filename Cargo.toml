@@ -10,7 +10,7 @@ description = "Generic ACP integration with Slack conversations and presentation
 
 [dependencies]
 amplifier-acp-connection = { git = "https://github.com/microsoft/amplifier-constellation", rev = "17024ba5a9834a69fc4835134bb499347bebb29d" }
-amplifier-native-platform = { git = "https://github.com/microsoft/amplifier-constellation", rev = "56403ec75f02c1361642695640949d30918556ae", features = ["local-auth", "installation"] }
+amplifier-native-platform = { git = "https://github.com/microsoft/amplifier-constellation", rev = "407c6a01452b4e5304981d4a823fc790667f446f", features = ["local-auth", "installation"] }
 anyhow = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }

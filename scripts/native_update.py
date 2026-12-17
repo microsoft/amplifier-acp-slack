@@ -217,11 +217,15 @@ class Worker:
     def managed_ready(self,value,request,generation=None):
         process=value.get('process_identity')
         observed_request=value.get('request')
+        autostart=value.get('autostart')
+        restart_on_failure=value.get('restart_on_failure',False)
         if (value.get('schema')!=MANAGER_SCHEMA or value.get('id')!=self.config['id']
             or not native_path_matches(value.get('home'),self.home) or not native_path_matches(value.get('executable'),self.binary)
             or value.get('state')!='ready' or value.get('request_current') is not True
             or value.get('profile_matches') is not True or value.get('launch_observed') is not True
-            or value.get('autostart') is not False or not isinstance(observed_request,dict) or observed_request.get('request_id')!=request
+            or type(autostart) is not bool or type(restart_on_failure) is not bool
+            or (restart_on_failure and not autostart)
+            or not isinstance(observed_request,dict) or observed_request.get('request_id')!=request
             or not isinstance(value.get('service'),dict) or not value['service']
             or not isinstance(process,dict) or type(process.get('pid')) is not int or process['pid']<=0
             or len(process)<2 or value.get('pid')!=process['pid']
@@ -234,13 +238,16 @@ class Worker:
             pointer=read(root/'active.json');identifier=pointer['request_id']
             if str(uuid.UUID(identifier))!=identifier:raise ValueError('invalid_native_request')
             request=read(root/'requests'/(identifier+'.json'));binding=request['binding']
+            autostart=binding['profile'].get('autostart')
+            restart_on_failure=binding['profile'].get('restart_on_failure',False)
             if (request['request_id']!=identifier or binding['id']!=self.config['id']
                 or not native_path_matches(binding['home'],self.home) or not native_path_matches(binding['profile']['executable'],self.binary)
                 or not native_path_matches(binding['profile']['cwd'],self.home)
                 or not isinstance(binding['profile']['args'],list) or len(binding['profile']['args'])!=3
                 or binding['profile']['args'][0]!='--home' or binding['profile']['args'][2]!='native-serve'
                 or not native_path_matches(binding['profile']['args'][1],self.home)
-                or binding['profile']['autostart'] is not False):raise ValueError('native_profile_changed')
+                or type(autostart) is not bool or type(restart_on_failure) is not bool
+                or (restart_on_failure and not autostart)):raise ValueError('native_profile_changed')
             try:witness=read(root/'requests'/(identifier+'.launched.json'))
             except FileNotFoundError:witness=None
             process=None
@@ -258,9 +265,13 @@ class Worker:
         control=value.get('control')
         current=(value.get('request_current') is True and value.get('profile_matches') is True
                  and isinstance(value.get('request'),dict) and value['request'].get('request_id')==intent['start_request_id']) if status else value.get('control_current') is True
+        autostart=value.get('autostart')
+        restart_on_failure=value.get('restart_on_failure',False)
         if (value.get('schema')!=MANAGER_SCHEMA or value.get('id')!=self.config['id']
             or not native_path_matches(value.get('home'),self.home) or not native_path_matches(value.get('executable'),self.binary)
-            or value.get('state')!='inactive' or not current or value.get('autostart') is not False
+            or value.get('state')!='inactive' or not current
+            or type(autostart) is not bool or type(restart_on_failure) is not bool
+            or (restart_on_failure and not autostart)
             or value.get('service')!=intent['service'] or not isinstance(control,dict)
             or control.get('request_id')!=intent['request_id'] or control.get('action')!='stop'
             or control.get('phase')!='inactive' or control.get('start_request_id')!=intent['start_request_id']

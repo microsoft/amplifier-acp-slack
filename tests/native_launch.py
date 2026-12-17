@@ -482,7 +482,7 @@ def managed_lifecycle(binary,env,result=None):
         assert value['schema']=='com.microsoft.amplifier.slack-native-status/1'
         assert value['id']==setup['id'] and exact_path_identity(value['home'],home)
         assert exact_path_identity(value['executable'],installed)
-        assert value['autostart'] is False and value['startup_change_supported'] is False
+        assert value['autostart'] is True and value['restart_on_failure'] is True and value['startup_change_supported'] is False
     def ready(value,request,process=None):
         exact(value)
         assert value['state']=='ready' and value['profile_matches'] is True

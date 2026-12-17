@@ -533,7 +533,7 @@ class FixtureTests(unittest.TestCase):
                 self.assertEqual(argv[3],'native-start');request=argv[-1]
                 (home/'native-manager/active.json').write_text(json.dumps({'request_id':request}))
                 (home/'native-manager/requests'/f'{request}.json').write_text(json.dumps({'request_id':request,'phase':'accepted','binding':{'id':ident}}))
-                value={'schema':'com.microsoft.amplifier.slack-native-status/1','id':ident,'home':str(home),'executable':str(installed),'autostart':False,'startup_change_supported':False,'state':'inactive','profile_matches':True,'request_current':True,'launch_observed':False}
+                value={'schema':'com.microsoft.amplifier.slack-native-status/1','id':ident,'home':str(home),'executable':str(installed),'autostart':True,'restart_on_failure':True,'startup_change_supported':False,'state':'inactive','profile_matches':True,'request_current':True,'launch_observed':False}
             return types.SimpleNamespace(pid=993,returncode=0,communicate=lambda timeout:(json.dumps(value).encode(),b''))
         result=self.root/'inactive-native-launch-result.json'
         with patch.object(m.tempfile,'mkdtemp',return_value=str(root)),patch.object(m.subprocess,'Popen',side_effect=process) as launch,patch.object(m.shutil,'rmtree') as remove:

@@ -89,7 +89,7 @@ class NativeUpdateTests(unittest.TestCase):
    self.assertFalse(u.native_path_matches('/home/Owner','/home/owner'))
  def managed_observation(self,worker,request):
   return {'schema':u.MANAGER_SCHEMA,'id':self.agent,'home':str(worker.home),'executable':str(worker.binary),
-          'state':'ready','request_current':True,'profile_matches':True,'launch_observed':True,'autostart':False,
+          'state':'ready','request_current':True,'profile_matches':True,'launch_observed':True,'autostart':True,'restart_on_failure':True,
           'request':{'request_id':request,'phase':'ready'},'pid':123,'process_identity':{'pid':123,'start_ticks':'456','boot_id':str(uuid.uuid4())},
           'service':{'manager':'fixture','name':'acp-slack-adapter-'+self.agent}}
  def test_managed_launch_records_same_intent_before_one_fixed_manager_dispatch(self):
@@ -147,8 +147,11 @@ class NativeUpdateTests(unittest.TestCase):
  def test_managed_ready_requires_current_full_generation_and_profile(self):
   worker=self.managed_worker();request=str(uuid.uuid4());value=self.managed_observation(worker,request)
   self.assertEqual(worker.managed_ready(value,request),value['process_identity'])
-  for key,changed in [('schema','old'),('id',str(uuid.uuid4())),('home','other'),('request_current',False),('profile_matches',False),('launch_observed',False),('autostart',True),('pid',124),('request',None),('service',{})]:
-   with self.subTest(key=key),self.assertRaises(u.ManagedUnknown):worker.managed_ready({**value,key:changed},request)
+  for key,changed in [('schema','old'),('id',str(uuid.uuid4())),('home','other'),('request_current',False),('profile_matches',False),('launch_observed',False),('autostart',None),('autostart','yes'),('restart_on_failure','yes'),('pid',124),('request',None),('service',{})]:
+   with self.subTest(key=key,changed=changed),self.assertRaises(u.ManagedUnknown):worker.managed_ready({**value,key:changed},request)
+  # Legacy autostart:false with restart_on_failure:false is accepted; restart_on_failure:true without autostart is refused.
+  self.assertEqual(worker.managed_ready({**value,'autostart':False,'restart_on_failure':False},request),value['process_identity'])
+  with self.assertRaises(u.ManagedUnknown):worker.managed_ready({**value,'autostart':False,'restart_on_failure':True},request)
   with self.assertRaises(u.ManagedUnknown):worker.managed_ready(value,str(uuid.uuid4()))
   with self.assertRaises(u.ManagedUnknown):worker.managed_ready(value,request,{**value['process_identity'],'start_ticks':'789'})
  def test_managed_start_and_health_share_one_original_60_second_window(self):
@@ -180,7 +183,7 @@ class NativeUpdateTests(unittest.TestCase):
   start=str(uuid.uuid4());process={'pid':123,'start_ticks':'456','boot_id':str(uuid.uuid4())}
   service={'manager':'fixture','name':'acp-slack-adapter-'+self.agent}
   binding={'id':self.agent,'home':str(worker.home),'service':service,'profile':{'executable':str(worker.binary),
-           'cwd':str(worker.home),'args':['--home',str(worker.home),'native-serve'],'autostart':False},'binary_sha256':u.digest(worker.binary),'update':None}
+           'cwd':str(worker.home),'args':['--home',str(worker.home),'native-serve'],'autostart':True,'restart_on_failure':True},'binary_sha256':u.digest(worker.binary),'update':None}
   manager=worker.home/'native-manager';u.write(manager/'active.json',{'request_id':start})
   u.write(manager/'requests'/(start+'.json'),{'request_id':start,'phase':'ready','binding':binding})
   if with_witness:u.write(manager/'requests'/(start+'.launched.json'),{'request_id':start,'binding':binding,'process':process})
@@ -188,7 +191,7 @@ class NativeUpdateTests(unittest.TestCase):
   return {'start_request_id':start,'process_identity':process if with_witness else None,'service':service}
  def managed_stop_reply(self,worker,intent):
   return {'schema':u.MANAGER_SCHEMA,'id':self.agent,'home':str(worker.home),'executable':str(worker.binary),
-          'state':'inactive','control_current':True,'autostart':False,'service':intent['service'],
+          'state':'inactive','control_current':True,'autostart':True,'restart_on_failure':True,'service':intent['service'],
           'control':{'request_id':intent['request_id'],'action':'stop','phase':'inactive','start_request_id':intent['start_request_id'],
                      'dispatch_outcome':'accepted','observation':'exact_profile_inactive_and_service_lock_available',
                      'process_identity':intent['process_identity'],'process_absent':True,'update_plan':self.id}}

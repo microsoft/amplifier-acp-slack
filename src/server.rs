@@ -1157,7 +1157,10 @@ async fn serve_inner(home: PathBuf, open_browser: bool, managed: bool) -> Result
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("This adapter already has a running service")?;
     let runtime_allowed = if managed {
-        crate::native_manager::validate_launch(&home)?
+        match crate::native_manager::validate_launch(&home)? {
+            crate::native_manager::LaunchDisposition::Run { runtime_allowed } => runtime_allowed,
+            crate::native_manager::LaunchDisposition::FencedStop => return Ok(()),
+        }
     } else {
         crate::native_update::validate_launch(&home)?
     };

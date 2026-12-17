@@ -235,7 +235,7 @@ pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
 pub fn set_startup(home: &Path, enabled: bool) -> Result<()> {
     ensure!(
         !crate::native_manager::is_managed(home)?,
-        "This connector uses its own native manager with startup at sign-in off. Changing that preference is not yet supported; its existing service was preserved."
+        "This connector's startup preference is managed by its native service profile. Changing that preference is not yet supported; its existing service was preserved."
     );
     let config = Config::load(home)?;
     ensure!(
@@ -266,8 +266,14 @@ pub async fn startup_get(
 ) -> crate::error::ApiResult<Json<Value>> {
     auth::check(&state, &headers, "admin", false)?;
     if crate::native_manager::is_managed(&state.home)? {
+        let configured = crate::native_manager::autostart_configured(&state.home)?;
+        let reason = if configured {
+            "Automatic startup and crash recovery are managed by the native service profile."
+        } else {
+            "Startup at sign-in is off for this existing native enrollment. Re-enroll the service to enable automatic startup and crash recovery."
+        };
         return Ok(Json(
-            json!({"configured":false,"change_supported":false,"manager_owner":crate::native_manager::OWNER,"reason":"Startup at sign-in is off. This manager profile does not yet support changing that preference."}),
+            json!({"configured":configured,"change_supported":false,"manager_owner":crate::native_manager::OWNER,"reason":reason}),
         ));
     }
     let status = std::fs::read(state.home.join("startup.json"))
