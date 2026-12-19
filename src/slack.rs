@@ -18,6 +18,7 @@ pub struct Slack {
     test: bool,
     bot_user: String,
     bot_id: String,
+    main_channel_replies: Vec<String>,
     people: Arc<Mutex<std::collections::HashMap<String, Value>>>,
     granted_scopes: Arc<Mutex<Option<Vec<String>>>>,
     workspace_url: Arc<Mutex<Option<String>>>,
@@ -48,6 +49,7 @@ impl Slack {
             test: c.slack.loopback_test,
             bot_user: c.slack.bot_user_id.clone(),
             bot_id: c.slack.bot_id.clone(),
+            main_channel_replies: c.slack.main_channel_replies.clone(),
             people: Arc::new(Mutex::new(std::collections::HashMap::new())),
             granted_scopes: Arc::new(Mutex::new(None)),
             workspace_url: Arc::new(Mutex::new(None)),
@@ -218,8 +220,12 @@ impl Slack {
         if let Some(text) = single {
             let mut payload = o.clone();
             payload.text = text;
+            payload.thread =
+                self.outbound_reply_thread(&store.lock().unwrap(), &o.channel, &o.thread);
             return self.publish_message(&payload, notice, None).await;
         }
+        let delivery_thread =
+            self.outbound_reply_thread(&store.lock().unwrap(), &o.channel, &o.thread);
         let mut first = None;
         for (position, index) in indices.iter().enumerate() {
             let (client_id, text, status, ts): (String, String, String, Option<String>) = {
@@ -255,7 +261,7 @@ impl Slack {
             let part = Outgoing {
                 id: client_id,
                 channel: o.channel.clone(),
-                thread: o.thread.clone(),
+                thread: delivery_thread.clone(),
                 text,
                 media: if position + 1 == indices.len() {
                     o.media.clone()
@@ -290,6 +296,54 @@ impl Slack {
             }
         }
         first.ok_or(ApiError::Uncertain)
+    }
+    /// Compute the outbound Slack `thread_ts` for an ordinary reply.
+    ///
+    /// Preserves original `thread_ts` during ingestion (for continuation checks,
+    /// reconnect recovery, and `thread_only_grants`), and only routes ordinary
+    /// non-huddle replies to the main channel when configured via
+    /// `slack.main_channel_replies`. Fails safe (keeps `thread`) whenever the
+    /// thread is a recorded huddle or its root message is unknown.
+    fn outbound_reply_thread(&self, store: &Store, channel: &str, thread: &str) -> String {
+        if thread.is_empty()
+            || channel.starts_with('D')
+            || !self
+                .main_channel_replies
+                .iter()
+                .any(|entry| entry == "*" || entry == channel)
+        {
+            return thread.to_owned();
+        }
+        let has_huddles_table = store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='slack_huddles')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true);
+        let is_own_huddle = if has_huddles_table {
+            store
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM slack_huddles h JOIN public_speech p ON p.id=h.root_delivery WHERE p.channel=?1 AND p.slack_ts=?2)",
+                    rusqlite::params![channel, thread],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        if is_own_huddle {
+            return thread.to_owned();
+        }
+        match store.message(channel, thread) {
+            Ok(Some(root)) if !root.deleted && !(root.bot && root.thread == root.ts) => {
+                String::new()
+            }
+            // Unknown, deleted, or coordination-root thread: fail safe and retain thread routing.
+            _ => thread.to_owned(),
+        }
     }
     pub async fn publish(&self, o: &Outgoing) -> std::result::Result<String, ApiError> {
         self.publish_with_metadata(o, None).await
@@ -1285,5 +1339,99 @@ mod readiness_tests {
         assert_eq!(complete["ready"], true);
         assert_eq!(complete["incoming"]["enabled"], c.media.incoming);
         assert_eq!(complete["missing_scopes"], json!([]));
+    }
+    #[test]
+    fn main_channel_replies_preserves_ingest_thread_and_routes_only_non_huddle_outbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let mut c = Config::new("CLU".into(), "owner".into());
+        c.slack.team_id = "T1".into();
+        c.slack.bot_user_id = "UBOT".into();
+        c.slack.bot_id = "BBOT".into();
+        c.slack.main_channel_replies = vec!["C123".into()];
+        c.validate().unwrap();
+        assert!(c.slack.replies_in_main_channel("C123"));
+        assert!(!c.slack.replies_in_main_channel("C999"));
+        assert!(!c.slack.replies_in_main_channel("D123"));
+        let slack = Slack::new(
+            &c,
+            Secrets {
+                app_token: "test-app".into(),
+                bot_token: "test-bot".into(),
+            },
+        )
+        .unwrap();
+
+        // Ordinary root + sub-thread reply in C123: stored message KEEPS real thread_ts,
+        // while outbound reply routes to the main channel ("").
+        receive(
+            &c,
+            &mut store,
+            &json!({
+                "event_id": "Ev0",
+                "event": {
+                    "type": "message",
+                    "channel": "C123",
+                    "channel_type": "group",
+                    "user": "UHUMAN",
+                    "ts": "1700000001.000100",
+                    "text": "Top-level message"
+                }
+            }),
+        )
+        .unwrap();
+        receive(
+            &c,
+            &mut store,
+            &json!({
+                "event_id": "Ev1",
+                "event": {
+                    "type": "message",
+                    "channel": "C123",
+                    "channel_type": "group",
+                    "user": "UHUMAN",
+                    "ts": "1700000002.000100",
+                    "thread_ts": "1700000001.000100",
+                    "text": "<@UBOT> hello in thread"
+                }
+            }),
+        )
+        .unwrap();
+        let ordinary = store.message("C123", "1700000002.000100").unwrap().unwrap();
+        assert_eq!(ordinary.thread, "1700000001.000100");
+        assert_eq!(
+            slack.outbound_reply_thread(&store, "C123", "1700000001.000100"),
+            ""
+        );
+
+        // Unknown root thread fails safe and retains native thread routing.
+        assert_eq!(
+            slack.outbound_reply_thread(&store, "C123", "1700009999.000100"),
+            "1700009999.000100"
+        );
+
+        // Explicit coordination huddle thread is preserved on outbound delivery too.
+        receive(
+            &c,
+            &mut store,
+            &json!({
+                "event_id": "Ev2",
+                "event": {
+                    "type": "message",
+                    "channel": "C123",
+                    "channel_type": "group",
+                    "user": "UPEER",
+                    "bot_id": "BPEER",
+                    "ts": "1700000010.000100",
+                    "text": "Coordination thread",
+                    "metadata": {"event_type": "acp_coordination_thread"}
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            slack.outbound_reply_thread(&store, "C123", "1700000010.000100"),
+            "1700000010.000100"
+        );
     }
 }

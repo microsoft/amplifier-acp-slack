@@ -753,8 +753,13 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
     let response_blocks = blocks.clone();
     let mut deciding = ambient && !host_attention;
     if deciding {
+        let handoff_note = if input.get("work_handoff").is_some() {
+            " Unfinished earlier work is attached in work_handoff; choose speak if it still needs action."
+        } else {
+            ""
+        };
         blocks = vec![
-            json!({"type":"text","text":format!("Decide quietly whether you should contribute to this conversation. Do not perform work, call tools, ask questions or draft the answer yet. Return exactly one final JSON object: {{\"decision\":\"speak\"}} or {{\"decision\":\"pass\",\"reason\":\"brief reason\"}}. Silence is appropriate when nothing useful is needed. This is only a participation decision; a separate turn will execute an accepted reply. Latest conversation projection:\n{}",serde_json::to_string(input)? )}),
+            json!({"type":"text","text":format!("Decide quietly whether you should contribute to this conversation. Do not perform work, call tools, ask questions or draft the answer yet. Return exactly one final JSON object: {{\"decision\":\"speak\"}} or {{\"decision\":\"pass\",\"reason\":\"brief reason\"}}. Silence is appropriate when nothing useful is needed.{handoff_note} This is only a participation decision; a separate turn will execute an accepted reply. Latest conversation projection:\n{}",serde_json::to_string(input)? )}),
         ];
     }
     if snapshots && deciding {
@@ -1128,11 +1133,20 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
             }
             let huddle_delivery =
                 crate::huddles::turn_has_delivery(&store, input["job_id"].as_str().unwrap_or(""))?;
+            let direct_dm = is_direct_conversation(input);
+            let bot_triggered = input["trigger"]["bot"] == true;
+            // In an ambient group channel, an incidental mention from another bot (e.g.
+            // "leaving LinkedIn to @CLU") can pass immediately without forcing a reply;
+            // direct human mentions still get one reconsideration prompt before allowing pass.
+            let group_bot_pass = !direct_dm && c.participation == "ambient" && bot_triggered;
+            let group_pass_allowed =
+                !direct_dm && c.participation == "ambient" && (bot_triggered || retried_direct);
             if !ambient
                 && !continuation
                 && !agent_wake
                 && !huddle_delivery
                 && !retried_direct
+                && !group_bot_pass
                 && parse_decision(&output)
                     .is_ok_and(|d| d.decision == "pass" && d.reason != "explicit_silence_request")
             {
@@ -1168,9 +1182,10 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                 output = "The agent returned attachment content.".into();
             }
             output = crate::followup::capture(home, c, input, &output)?;
-            let quiet_continuation = (continuation || agent_wake || huddle_delivery || ambient)
-                && (output.trim().is_empty()
-                    || parse_decision(&output).is_ok_and(|d| d.decision == "pass"));
+            let parsed_pass = parse_decision(&output).is_ok_and(|d| d.decision == "pass");
+            let quiet_continuation = ((continuation || agent_wake || huddle_delivery || ambient)
+                && (output.trim().is_empty() || parsed_pass))
+                || (group_pass_allowed && parsed_pass);
             if quiet_continuation
                 && (!tool_observations_complete
                     || !callbacks.is_empty()
@@ -1187,7 +1202,7 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                 |r| r.get(0),
             )?;
             let mut d = if quiet_continuation
-                && ambient
+                && (ambient || group_pass_allowed)
                 && !continuation
                 && !agent_wake
                 && !huddle_delivery
@@ -1518,7 +1533,7 @@ fn direct_reply(text: &str) -> Result<Decision> {
     if let Ok(d) = parse_decision(text) {
         ensure!(
             d.decision == "speak" || d.reason == "explicit_silence_request",
-            "An optional group silence decision is not valid in a direct conversation"
+            crate::diagnostics::Failure::answer()
         );
         return Ok(d);
     }
@@ -1548,22 +1563,25 @@ fn context_tools_status(enabled: bool, http_supported: bool, session_resumed: bo
     })
 }
 
+pub(crate) fn is_direct_conversation(input: &Value) -> bool {
+    let kind = input["orientation"]["conversation_kind"].as_str();
+    kind == Some("direct")
+        || (kind.is_none()
+            && input["conversation"]["channel"]
+                .as_str()
+                .is_some_and(|v| v.starts_with('D')))
+}
+
 /// Ambient participation is a group policy. A verified 1:1 DM or explicit
 /// address takes precedence without granting any extra retrieval authority.
 pub fn optional_participation(c: &Config, input: &Value) -> bool {
     if c.participation != "ambient"
         || input.get("accepted_work_continuation").is_some()
         || input.get("agent_wake").is_some()
-        || input.get("work_handoff").is_some()
     {
         return false;
     }
-    let kind = input["orientation"]["conversation_kind"].as_str();
-    let direct = kind == Some("direct")
-        || (kind.is_none()
-            && input["conversation"]["channel"]
-                .as_str()
-                .is_some_and(|v| v.starts_with('D')));
+    let direct = is_direct_conversation(input);
     let mentioned = !c.slack.bot_user_id.is_empty()
         && input["trigger"]["text"]
             .as_str()
@@ -1860,6 +1878,11 @@ mod participation_tests {
         assert!(optional_participation(
             &c,
             &json!({"conversation":{"channel":"Cgroup"},"trigger":{"text":"Discussing a topic"}})
+        ));
+        // Unmentioned group messages stay ambient even when a prior work_handoff is attached.
+        assert!(optional_participation(
+            &c,
+            &json!({"conversation":{"channel":"Cgroup"},"trigger":{"text":"<@UOTHER> thanks"},"work_handoff":{"earlier_requests":[]}})
         ));
         assert!(direct_reply(r#"{"decision":"pass","reason":"Nothing to add"}"#).is_err());
         assert_eq!(
