@@ -569,7 +569,23 @@ fn pending_blocks(id: &str, tool: &Value, options: &[Value], remaining: i64) -> 
     }
     for (index, option) in options.iter().enumerate() {
         let label = option_label(option, options, index);
-        blocks.push(json!({"type":"actions","elements":[{"type":"button","action_id":"acp_permission","text":{"type":"plain_text","text":label},"accessibility_label":label,"value":format!("{id}:{index}")}]}));
+        let mut button = json!({
+            "type": "button",
+            "action_id": "acp_permission",
+            "text": {"type": "plain_text", "text": label},
+            "accessibility_label": label,
+            "value": format!("{id}:{index}"),
+        });
+        match option["kind"].as_str() {
+            Some("allow_once") => {
+                button["style"] = json!("primary");
+            }
+            Some("reject_once" | "reject_always") => {
+                button["style"] = json!("danger");
+            }
+            _ => {}
+        }
+        blocks.push(json!({"type":"actions","elements":[button]}));
     }
     blocks.push(json!({"type":"actions","elements":[{"type":"button","action_id":"acp_permission","text":{"type":"plain_text","text":"Cancel request"},"value":format!("{id}:cancel")}]}));
     blocks

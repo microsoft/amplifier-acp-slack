@@ -119,6 +119,10 @@ pub struct SlackConfig {
     pub bot_user_id: String,
     pub bot_id: String,
     pub channels: Vec<String>,
+    /// Optional channel IDs (or "*" for all channels) where replies to non-huddle
+    /// messages post in the main channel instead of staying inside sub-threads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_channel_replies: Vec<String>,
     pub allow_dms: bool,
     pub api_base: String,
     pub loopback_test: bool,
@@ -132,6 +136,7 @@ impl Default for SlackConfig {
             bot_user_id: String::new(),
             bot_id: String::new(),
             channels: vec![],
+            main_channel_replies: vec![],
             allow_dms: true,
             api_base: "https://slack.com/api/".into(),
             loopback_test: false,
@@ -146,6 +151,15 @@ impl SlackConfig {
         } else {
             format!("{} ({})", self.workspace_name, self.team_id)
         }
+    }
+    /// True when non-huddle messages in this channel should stay in the main channel
+    /// rather than replying inside sub-threads.
+    pub fn replies_in_main_channel(&self, channel: &str) -> bool {
+        !channel.starts_with('D')
+            && self
+                .main_channel_replies
+                .iter()
+                .any(|entry| entry == "*" || entry == channel)
     }
 }
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -272,6 +286,16 @@ impl Config {
         ensure!(
             ["mentions", "ambient"].contains(&self.participation.as_str()),
             "Participation must be mentions or ambient"
+        );
+        ensure!(
+            self.slack.main_channel_replies.len() <= 64
+                && self.slack.main_channel_replies.iter().all(|entry| {
+                    entry == "*"
+                        || ((entry.starts_with('C') || entry.starts_with('G'))
+                            && entry.len() <= 80
+                            && entry.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                }),
+            "main_channel_replies entries must be '*' or Slack channel IDs (max 64)"
         );
         ensure!(
             self.context.owner_slack_user_id.is_empty()

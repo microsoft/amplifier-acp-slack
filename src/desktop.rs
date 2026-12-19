@@ -205,18 +205,35 @@ pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
     if config.server.web_transport == WebTransport::LocalHttp
         && !home.join("secrets/local-password").exists()
     {
-        let setup: Value =
-            serde_json::from_slice(&std::fs::read(home.join("secrets/first-account"))?)?;
-        ensure!(
-            setup["expires_at"].as_i64().unwrap_or(0) > crate::model::now_ms(),
-            "The setup link expired. Close this connector and open the app again."
-        );
-        let token = setup["token"].as_str().context("Invalid setup receipt")?;
-        ensure!(
-            token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
-            "Invalid setup receipt"
-        );
-        url.push_str(&format!("/#setup={token}"));
+        let first_account_path = home.join("secrets/first-account");
+        if config.setup_complete {
+            // Headless or API-configured installations that already completed Slack setup
+            // may never create a browser local-password; an expired or missing initial
+            // setup link must not prevent restarting the connector. Never print the
+            // one-time setup token to stdout/logs when running headless (!open_browser).
+            if open_browser
+                && let Ok(bytes) = std::fs::read(&first_account_path)
+                && let Ok(setup) = serde_json::from_slice::<Value>(&bytes)
+                && setup["expires_at"].as_i64().unwrap_or(0) > crate::model::now_ms()
+                && let Some(token) = setup["token"].as_str()
+                && token.len() == 64
+                && token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                url.push_str(&format!("/#setup={token}"));
+            }
+        } else {
+            let setup: Value = serde_json::from_slice(&std::fs::read(&first_account_path)?)?;
+            ensure!(
+                setup["expires_at"].as_i64().unwrap_or(0) > crate::model::now_ms(),
+                "The setup link expired. Close this connector and open the app again."
+            );
+            let token = setup["token"].as_str().context("Invalid setup receipt")?;
+            ensure!(
+                token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid setup receipt"
+            );
+            url.push_str(&format!("/#setup={token}"));
+        }
     }
     if open_browser {
         if url.starts_with("https:") {
@@ -646,5 +663,36 @@ mod api_result_tests {
             error("status", StatusCode::INTERNAL_SERVER_ERROR, b"{}"),
             "Management operation failed (HTTP 500 Internal Server Error)"
         );
+    }
+    #[test]
+    fn ready_allows_expired_first_account_after_setup_complete() {
+        use super::{Config, WebTransport, ready};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("secrets")).unwrap();
+        std::fs::write(
+            home.join("endpoints.json"),
+            r#"{"base_url":"http://127.0.0.1:39791"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("secrets/first-account"),
+            format!(r#"{{"token":"{}","expires_at":1}}"#, "a".repeat(64)),
+        )
+        .unwrap();
+        let mut cfg = Config::new("CLU".into(), "owner".into());
+        cfg.server.web_transport = WebTransport::LocalHttp;
+        cfg.server.public_url = Some("http://127.0.0.1:39791".into());
+        cfg.setup_complete = false;
+        assert!(ready(home, &cfg, false).is_err());
+
+        cfg.setup_complete = true;
+        ready(home, &cfg, false).unwrap();
+
+        // Missing or malformed first-account also succeeds once setup is complete.
+        std::fs::write(home.join("secrets/first-account"), "{broken").unwrap();
+        ready(home, &cfg, false).unwrap();
+        std::fs::remove_file(home.join("secrets/first-account")).unwrap();
+        ready(home, &cfg, false).unwrap();
     }
 }
