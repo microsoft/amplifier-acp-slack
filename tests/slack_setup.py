@@ -159,6 +159,36 @@ class ConfirmationRefusalTests(unittest.TestCase):
             (folder/'credentials.json').write_text('{}')
             self.assertFalse(s.explicit_invalid_challenge(result,args,folder))
 
+    no_token = 'No token returned from the following Slack API method apps.hosted.exchangeAuthTicket. Login can not be completed.\n'
+    def test_only_exact_no_token_returned_is_typed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder=Path(temporary); args=('auth','login','--ticket','fixture-ticket','--challenge','fixture-code')
+            result=SimpleNamespace(returncode=1,stdout='',stderr=self.no_token)
+            self.assertTrue(s.explicit_no_token_returned(result,args,folder))
+            self.assertFalse(s.explicit_invalid_challenge(result,args,folder))
+            for output in ['No token returned', self.no_token+'Another failure (request_timeout)\n',
+                           self.no_token+'Some error (invalid_auth)\n']:
+                with self.subTest(output=output):
+                    self.assertFalse(s.explicit_no_token_returned(SimpleNamespace(returncode=1,stdout='',stderr=output),args,folder))
+            for code in [0,-9]:
+                self.assertFalse(s.explicit_no_token_returned(SimpleNamespace(returncode=code,stdout='',stderr=self.no_token),args,folder))
+            self.assertFalse(s.explicit_no_token_returned(result,('deploy',),folder))
+            (folder/'credentials.json').write_text('{}')
+            self.assertFalse(s.explicit_no_token_returned(result,args,folder))
+
+    def test_no_token_returned_retires_pending_and_preserves_saved_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home=Path(temporary); folder=home/'secrets/slack-setup'; folder.mkdir(parents=True)
+            s.write(folder/'auth/credentials.json', {'TOLD':{'team_id':'TOLD','token':'preserved'}})
+            saved=(folder/'auth/credentials.json').read_bytes()
+            s.write(folder/'pending.json', {'ticket':'fixture-ticket','expires_at':s.time.time()+600})
+            with patch.object(s,'ensure_cli',return_value=folder/'slack'), patch.object(s.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr=self.no_token)):
+                with self.assertRaises(s.ConfirmationRefusal) as error:
+                    s.execute(home,'confirm',{'challenge':'fixture-code'})
+            self.assertEqual(error.exception.code,'no_token_returned')
+            self.assertFalse((folder/'pending.json').exists())
+            self.assertEqual(saved,(folder/'auth/credentials.json').read_bytes())
+
     def test_cli_preserves_generic_unknowns_and_never_returns_raw_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder=Path(temporary)
