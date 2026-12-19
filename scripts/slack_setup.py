@@ -49,6 +49,10 @@ class ConfirmationRefusal(SetupError):
         'invalid_confirmation_format': 'Enter the confirmation code shown by Slack.',
         'authorization_expired': 'That authorization attempt expired. Start authorization again.',
         'invalid_challenge': 'Slack refused that confirmation code and expired its ticket. Start authorization again.',
+        'no_token_returned': (
+            'Slack did not return a CLI token for this workspace (this can happen on Free workspaces where Slack CLI auth is unavailable). '
+            'Use Advanced setup with the App Manifest at api.slack.com/apps instead.'
+        ),
     }
 
     def __init__(self, code):
@@ -56,19 +60,43 @@ class ConfirmationRefusal(SetupError):
         self.code = code
 
 
+def _is_confirm_cli_failure(result, args, auth_dir):
+    return not (
+        result.returncode <= 0
+        or len(args) != 6
+        or args[:2] != ('auth', 'login')
+        or args[2] != '--ticket'
+        or args[4] != '--challenge'
+        or auth_dir is None
+        or os.path.lexists(auth_dir / 'credentials.json')
+    )
+
+
 def explicit_invalid_challenge(result, args, auth_dir):
     # Pinned Slack CLI 4.12.0: ExchangeAuthTicket returns its API error before
     # saveNewAuth. Match that method and exact known heading, not a substring
     # echoed by a generic failure. Any credential output contradicts refusal.
-    if (result.returncode <= 0 or len(args) != 6 or args[:2] != ('auth', 'login')
-            or args[2] != '--ticket' or args[4] != '--challenge' or auth_dir is None
-            or os.path.lexists(auth_dir / 'credentials.json')):
+    if not _is_confirm_cli_failure(result, args, auth_dir):
         return False
     output = result.stdout + result.stderr
     lines = {line.strip() for line in output.splitlines()}
     return ('The following error was returned by the apps.hosted.exchangeAuthTicket Slack API method' in lines
             and 'The challenge code is invalid (invalid_challenge)' in lines
             and set(re.findall(r'\(([a-z][a-z0-9_]+)\)', output)) == {'invalid_challenge'})
+
+
+def explicit_no_token_returned(result, args, auth_dir):
+    # Pinned Slack CLI 4.12.0: apps.hosted.exchangeAuthTicket returned ok with
+    # an empty token before saveNewAuth. Reject output carrying any other
+    # Slack API error code so ambiguous failures stay generic.
+    if not _is_confirm_cli_failure(result, args, auth_dir):
+        return False
+    output = result.stdout + result.stderr
+    lines = {line.strip() for line in output.splitlines()}
+    return (
+        'No token returned from the following Slack API method apps.hosted.exchangeAuthTicket. Login can not be completed.' in lines
+        and not re.findall(r'\(([a-z][a-z0-9_]+)\)', output)
+    )
 
 
 def read(path, default=None):
@@ -230,6 +258,8 @@ def cli(folder, *args, cwd=None, auth_dir=None):
     if result.returncode:
         if explicit_invalid_challenge(result, args, auth_dir):
             raise ConfirmationRefusal('invalid_challenge')
+        if explicit_no_token_returned(result, args, auth_dir):
+            raise ConfirmationRefusal('no_token_returned')
         for code, explanation in [
             ('app_approval_request_pending', 'The app is awaiting Slack administrator approval. After approval, choose Connect again.'),
             ('app_approval_request_eligible', 'Slack requires administrator approval for this app. Ask your workspace administrator to approve it, then retry.'),
@@ -417,7 +447,7 @@ def execute(home, action, body):
             try:
                 cli(folder, 'auth', 'login', '--ticket', pending['ticket'], '--challenge', challenge, auth_dir=staging)
             except ConfirmationRefusal as error:
-                if error.code != 'invalid_challenge' or os.path.lexists(staging / 'credentials.json'):
+                if error.code not in ('invalid_challenge', 'no_token_returned') or os.path.lexists(staging / 'credentials.json'):
                     raise SetupError('Slack authorization was not confirmed. Check saved setup before continuing.')
                 # This known Slack rejection expires this ticket. Retire only
                 # the exact pending ticket under our existing installation lock;

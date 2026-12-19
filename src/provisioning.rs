@@ -23,6 +23,7 @@ impl std::fmt::Display for ConfirmationRefusal {
         f.write_str(match self.0 {
             "invalid_confirmation_format" => "Enter the confirmation code shown by Slack.",
             "authorization_expired" => "That authorization attempt expired. Start authorization again.",
+            "no_token_returned" => "Slack did not return a CLI token for this workspace (this can happen on Free workspaces where Slack CLI auth is unavailable). Use Advanced setup with the App Manifest at api.slack.com/apps instead.",
             _ => "Slack refused that confirmation code and expired its ticket. Start authorization again.",
         })
     }
@@ -38,6 +39,7 @@ fn helper_result(doc: Value) -> anyhow::Result<Value> {
             Some("invalid_confirmation_format") => Some("invalid_confirmation_format"),
             Some("authorization_expired") => Some("authorization_expired"),
             Some("invalid_challenge") => Some("invalid_challenge"),
+            Some("no_token_returned") => Some("no_token_returned"),
             _ => None,
         };
         if let Some(code) = code {
@@ -1168,6 +1170,7 @@ if '--challenge' in sys.argv:
             "invalid_confirmation_format",
             "authorization_expired",
             "invalid_challenge",
+            "no_token_returned",
         ] {
             let error=helper_result(json!({"ok":false,"error":"must not be reflected","confirmation_refusal":{"schema":1,"action":"confirm","code":code}})).unwrap_err();
             assert_eq!(error.downcast_ref::<ConfirmationRefusal>().unwrap().0, code);
@@ -1227,7 +1230,18 @@ if '--challenge' in sys.argv:
     #[tokio::test]
     async fn actual_helper_known_confirmation_refusal_is_typed_but_generic_nonzero_is_not() {
         use sha2::{Digest, Sha256};
-        for known in [false, true] {
+        let cases = [
+            (None, "generic invalid_challenge failure"),
+            (
+                Some("invalid_challenge"),
+                "The following error was returned by the apps.hosted.exchangeAuthTicket Slack API method\nThe challenge code is invalid (invalid_challenge)",
+            ),
+            (
+                Some("no_token_returned"),
+                "No token returned from the following Slack API method apps.hosted.exchangeAuthTicket. Login can not be completed.",
+            ),
+        ];
+        for (expected_code, output) in cases {
             let (_home, state, headers) = fresh("", "");
             let folder = approving_cli(&state, "TONE", "one");
             private_write(
@@ -1236,11 +1250,6 @@ if '--challenge' in sys.argv:
             )
             .unwrap();
             let before = std::fs::read(folder.join("auth/credentials.json")).unwrap();
-            let output = if known {
-                "The following error was returned by the apps.hosted.exchangeAuthTicket Slack API method\nThe challenge code is invalid (invalid_challenge)"
-            } else {
-                "generic invalid_challenge failure"
-            };
             let script = format!(
                 "#!/usr/bin/env python3\nimport sys\nprint({:?},file=sys.stderr)\nraise SystemExit(1)\n",
                 output
@@ -1256,9 +1265,10 @@ if '--challenge' in sys.argv:
                 request("confirm", "fixture-code", ""),
             )
             .await;
-            if known {
+            if let Some(code) = expected_code {
                 let value = result.unwrap().0;
-                assert_eq!(value["confirmation_refusal"]["code"], "invalid_challenge");
+                assert_eq!(value["confirmation_refusal"]["code"], code);
+                assert!(!value["message"].as_str().unwrap_or("").is_empty());
                 assert_eq!(
                     value["confirmation_refusal"]["id"],
                     state.instance_config().id

@@ -327,6 +327,12 @@
       // A refused approval (another workspace, or an expired attempt) ends this ticket; a mistyped code does not.
       try{app.slackSetup=await api("setup/slack",{method:"POST",body:{action:"confirm",challenge:details.challenge}});}
       catch(e){if(e.stale||e.status===401)throw e;await refresh(false);if(app.slackSetup?.authorization_pending===false){app.slackTicket=null;app.notice="";}throw e;}
+      if(app.slackSetup?.confirmation_refusal){
+        const msg=app.slackSetup.message||"Slack authorization was refused.";
+        await refresh(false);
+        if(app.slackSetup?.authorization_pending===false){app.slackTicket=null;app.notice="";}
+        throw new Error(msg);
+      }
       app.slackTicket=null;
       for(const f of root.querySelectorAll('[name="challenge"]'))f.value="";
       app.config=await api("config");
