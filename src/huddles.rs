@@ -74,7 +74,7 @@ fn load(db: &Connection, id: &str) -> Result<Huddle> {
 pub(crate) fn current_source(db: &Connection, c: &Config, source: &Message) -> Result<bool> {
     Ok(!source.channel.starts_with('D') && current_reply_source(db, c, source)?)
 }
-fn current_reply_source(db: &Connection, c: &Config, source: &Message) -> Result<bool> {
+pub(crate) fn current_reply_source(db: &Connection, c: &Config, source: &Message) -> Result<bool> {
     let raw: Option<String> = db
         .query_row(
             "SELECT body FROM messages WHERE channel=?1 AND ts=?2",

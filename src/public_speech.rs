@@ -136,6 +136,10 @@ pub fn claim(s: &mut Store, c: &Config) -> Result<Option<Outgoing>> {
         tx.commit()?;
         return Ok(None);
     }
+    if !crate::channel_post::claimable(&tx, c, &out.id)? {
+        tx.commit()?;
+        return Ok(None);
+    }
     let allowed = crate::huddles::delivery_current(&tx, c, &out.id)?
         && c.enabled
         && c.allows(&out.channel, "")
@@ -220,6 +224,9 @@ pub async fn pump(
     // An owner message is sent only while Slack confirms that its owner can
     // still read its source. Anything else was settled without sending.
     if !crate::owner_message::authorize_delivery(home, c, &out.id, client).await? {
+        return Ok(true);
+    }
+    if !crate::channel_post::authorize_delivery(home, c, &out.id, client).await? {
         return Ok(true);
     }
     let metadata = {

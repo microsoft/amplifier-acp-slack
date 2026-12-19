@@ -72,6 +72,7 @@ impl Slack {
         let url = format!("{}{method}", self.base);
         let request = if [
             "users.conversations",
+            "conversations.info",
             "conversations.history",
             "conversations.replies",
             "conversations.members",

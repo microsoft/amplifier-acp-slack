@@ -101,6 +101,7 @@ impl Store {
         crate::public_speech::initialize(&store)?;
         crate::huddles::initialize(&store)?;
         crate::owner_message::initialize(&store)?;
+        crate::channel_post::initialize(&store)?;
         crate::context::initialize(&store)?;
         crate::wake::initialize(&store)?;
         Ok(store)
