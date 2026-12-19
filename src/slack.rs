@@ -946,7 +946,7 @@ impl Slack {
                                         let _=self.call("views.update",json!({"view_id":payload["view"]["id"],"view":{"type":"modal","title":{"type":"plain_text","text":"Response sent"},"close":{"type":"plain_text","text":"Close"},"blocks":[{"type":"section","text":{"type":"plain_text","text":"Your choice was sent to the agent. If you opened a sign-in page, finish there."}}]}}),false).await;
                                 }
                                 if payload["team"]["id"]==c.slack.team_id && payload["api_app_id"]==c.slack.app_id
-                                    && payload["actions"][0]["action_id"] == "acp_permission" {
+                                    && payload["actions"][0]["action_id"].as_str().is_some_and(crate::permissions::is_permission_action_id) {
                                     let latest=Config::load(home)?;
                                     let s=store.lock().unwrap();
                                     if crate::permissions::action(&s,&latest,payload).is_err() {

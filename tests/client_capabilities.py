@@ -39,8 +39,11 @@ class InteractiveSlack(SlackFixture):
                 await self.deliver(message)
                 return web.json_response({'ok':True,'ts':message['ts']})
         return await super().api(request)
-    async def action(self,post,index,action_id='acp_permission',**overrides):
-        payload={'type':'block_actions','team':{'id':'Ttest'},'api_app_id':'Aalpha','user':{'id':'UHUMAN'},'container':{'type':'message','channel_id':post['channel'],'message_ts':post['ts']},'trigger_id':'fixture-trigger','actions':[{'action_id':action_id,'value':post['client_msg_id']+(':'+str(index) if action_id=='acp_permission' else '')}]}
+    async def action(self,post,index,action_id=None,**overrides):
+        if action_id is None:
+            action_id=f'acp_permission:{index}'
+        is_perm=action_id=='acp_permission' or action_id.startswith('acp_permission:')
+        payload={'type':'block_actions','team':{'id':'Ttest'},'api_app_id':'Aalpha','user':{'id':'UHUMAN'},'container':{'type':'message','channel_id':post['channel'],'message_ts':post['ts']},'trigger_id':'fixture-trigger','actions':[{'action_id':action_id,'value':post['client_msg_id']+(':'+str(index) if is_perm else '')}]}
         payload.update(overrides)
         eid=str(uuid.uuid4());await self.sockets['alpha'].send_json({'type':'interactive','envelope_id':eid,'payload':payload})
         await until(lambda:eid in self.acks,'interaction acknowledged')
@@ -82,10 +85,11 @@ async def main():
                 assert (workspace/'client-file.txt').read_text()=='first\nsecond\n';assert not (home/'no.txt').exists()
                 passed('Filesystem line ranges, cross-root and symlink rejection; terminal isolation, output, release and concurrent wait/kill')
             _,post=await permission('Dapproval')
-            buttons=[b['elements'][0] for b in post['blocks'] if b.get('type')=='actions']
-            assert [b['text']['text'] for b in buttons]==['Allow this request','Deny','Remember matching action','Block matching action','Cancel request']
-            assert 'Remember covers matching requests' in json.dumps(post)
-            assert 'not the permission duration' in json.dumps(post)
+            buttons=[el for b in post['blocks'] if b.get('type')=='actions' for el in b.get('elements',[])]
+            assert [b['text']['text'] for b in buttons]==['Allow once','Deny','Always allow','Always deny','Cancel']
+            assert len({b['action_id'] for b in buttons})==len(buttons),'button action_ids must be unique within an actions block'
+            assert 'Always choices ask the agent to remember matching requests' in json.dumps(post)
+            assert 'not how long permission lasts' in json.dumps(post)
             assert 'Explicitly approved' not in json.dumps(post) and str(workspace) not in json.dumps(post)
             assert all(len(b['text']['text'])<=30 for b in buttons)
             for override in ({'user':{'id':'UOTHER'}},{'container':{'channel_id':'Dother','message_ts':post['ts']}},{'container':{'channel_id':post['channel'],'message_ts':'wrong-message'}},{'team':{'id':'Tother'}},{'api_app_id':'Aother'}):
@@ -112,7 +116,7 @@ async def main():
             closed=next(p for p in fixture.updated if p['channel']=='Dapproval')
             assert 'Create the harmless approval-check file' in json.dumps(closed),closed
             assert 'permission_details' in json.dumps(closed) and 'acp_permission' not in json.dumps(closed)
-            assert 'Execution is not confirmed here' in json.dumps(closed)
+            assert 'Approved once' in json.dumps(closed)
             views_before=len(fixture.views)
             await fixture.action(post,0,action_id='permission_details')
             await until(lambda:len(fixture.views)>views_before,'closed request details available')
@@ -172,8 +176,8 @@ async def main():
             assert rows(home,'SELECT status,option_id FROM permissions WHERE id=?',(post['client_msg_id'],))[0]==('approved','forever')
             await until(lambda:any(p.get('channel')=='Dalways' for p in fixture.updated),'persistent allow card closed')
             closed=next(p for p in fixture.updated if p['channel']=='Dalways')
-            assert 'Remember matching action selected' in json.dumps(closed)
-            assert "Manage the rule in the agent's settings" in json.dumps(closed)
+            assert 'Always allow selected' in json.dumps(closed)
+            assert "Manage saved rules in your agent's approval settings" in json.dumps(closed)
             (workspace/'approved.txt').unlink()
             await fixture.action(post,2)
             assert not (workspace/'approved.txt').exists()
@@ -186,7 +190,7 @@ async def main():
             assert rows(home,'SELECT option_id FROM permissions WHERE id=?',(post['client_msg_id'],))[0][0]=='never'
             await until(lambda:any(p.get('channel')=='Dalways' and p.get('markdown_text')=='permission '+json.dumps({'outcome':'selected','optionId':'never'}) for p in fixture.posts),'exact persistent rejection returned to peer')
             assert not (workspace/'approved.txt').exists()
-            await until(lambda:any(p.get('channel')=='Dalways' and 'Block matching action selected' in json.dumps(p) for p in fixture.updated),'persistent reject card closed')
+            await until(lambda:any(p.get('channel')=='Dalways' and 'Always deny selected' in json.dumps(p) for p in fixture.updated),'persistent reject card closed')
             passed('Always choices return exact endpoint IDs; the agent owns remembered scope and the connector grants no inferred future permission')
             _,post=await permission('Ddenial');await fixture.action(post,1)
             await until(lambda:count(home,"SELECT COUNT(*) FROM permissions WHERE id=? AND status='denied'",(post['client_msg_id'],))==1,'denial recorded')
