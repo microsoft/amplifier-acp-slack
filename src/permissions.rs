@@ -197,6 +197,10 @@ pub fn resolve(
     )?;
     Ok(())
 }
+pub(crate) fn is_permission_action_id(action_id: &str) -> bool {
+    action_id == "acp_permission" || action_id.starts_with("acp_permission:")
+}
+
 pub fn action(store: &Store, c: &Config, payload: &Value) -> Result<()> {
     ensure!(
         payload["type"] == "block_actions",
@@ -204,7 +208,10 @@ pub fn action(store: &Store, c: &Config, payload: &Value) -> Result<()> {
     );
     let actions = payload["actions"].as_array().context("Missing actions")?;
     ensure!(
-        actions.len() == 1 && actions[0]["action_id"] == "acp_permission",
+        actions.len() == 1
+            && actions[0]["action_id"]
+                .as_str()
+                .is_some_and(is_permission_action_id),
         "Unknown permission control"
     );
     let value = actions[0]["value"]
@@ -300,9 +307,91 @@ pub async fn details(home: &Path, c: &Config, slack: &Slack, payload: &Value) ->
     Ok(())
 }
 // Display-only helpers. Producer text is inert plain_text, never parsed into
-// approval authority. Raw arguments, locations and scope stay in the existing
-// requester-only modal, not the originating (potentially public) Slack room.
-fn summary(tool: &Value) -> String {
+// approval authority. In shared channels, raw arguments, locations and scope
+// stay in the requester-only private modal, never in the room message. In 1:1
+// private DMs (channel IDs starting with 'D'), where the approver is the sole
+// human participant, a bounded, secret-redacted plain-text summary of MCP tool
+// arguments is shown inline alongside the full "View request" modal.
+fn is_hidden_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+fn sanitize_inline(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if is_hidden_format_char(ch) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else if max_chars == 1 {
+        "…".into()
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn humanize_slug(slug: &str) -> String {
+    let words: Vec<&str> = slug.split(['_', '-']).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return slug.into();
+    }
+    let mut out = String::new();
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if idx == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn looks_like_slug(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(' ')
+        && s.contains(['_', '-'])
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn raw_summary(tool: &Value) -> String {
     tool["title"]
         .as_str()
         .filter(|title| !title.trim().is_empty())
@@ -311,22 +400,206 @@ fn summary(tool: &Value) -> String {
         .take(1600)
         .collect()
 }
+
+fn summary(tool: &Value) -> String {
+    let raw = tool["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("Agent action");
+    let formatted = if let Some((server, action)) = raw.split_once(" / ")
+        && !server.is_empty()
+        && !server.contains(' ')
+        && !action.contains(' ')
+        && looks_like_slug(action)
+    {
+        format!("{} ({})", humanize_slug(action), server)
+    } else {
+        raw.into()
+    };
+    let clean = sanitize_inline(&formatted, 1600);
+    if clean.is_empty() {
+        "Agent action".into()
+    } else {
+        clean
+    }
+}
+
+fn is_sensitive_or_omitted_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if matches!(normalized.as_str(), "command" | "env" | "key") {
+        return true;
+    }
+    [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "passcode",
+        "pwd",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "signingkey",
+        "sshkey",
+        "auth",
+        "cookie",
+        "credential",
+        "bearer",
+        "sessionid",
+        "otp",
+        "jwt",
+        "header",
+        "url",
+        "uri",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+fn format_inline_value(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let clean = sanitize_inline(s, 110);
+            (!clean.is_empty()).then_some(clean)
+        }
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(items) if !items.is_empty() => {
+            let parts: Vec<String> = items
+                .iter()
+                .take(3)
+                .filter_map(|item| match item {
+                    Value::String(s) => {
+                        let clean = sanitize_inline(s, 40);
+                        (!clean.is_empty()).then_some(clean)
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .collect();
+            let hidden = items.len().saturating_sub(parts.len());
+            if parts.is_empty() {
+                Some(format!("{} item(s)", items.len()))
+            } else if hidden > 0 {
+                Some(format!("{} (+{} more)", parts.join(", "), hidden))
+            } else {
+                Some(parts.join(", "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn dm_summary_lines(tool: &Value) -> Option<String> {
+    let raw = tool.get("rawInput")?.as_object()?;
+    // Only summarize explicit MCP tool-call argument bags (server + tool + arguments),
+    // keeping workspace file paths/content and arbitrary command arguments strictly in the modal.
+    if !(raw.get("server").and_then(Value::as_str).is_some()
+        && raw.get("tool").and_then(Value::as_str).is_some())
+    {
+        return None;
+    }
+    let args = raw.get("arguments")?.as_object()?;
+    if args.is_empty() {
+        return None;
+    }
+    const PRIORITY_KEYS: &[&str] = &[
+        "account",
+        "to",
+        "recipients",
+        "cc",
+        "bcc",
+        "subject",
+        "title",
+        "summary",
+        "response",
+        "status",
+        "action",
+        "query",
+        "calendar_id",
+        "event_id",
+        "start",
+        "end",
+        "label_ids",
+        "add_labels",
+        "remove_labels",
+        "message",
+        "body",
+        "text",
+    ];
+    let mut ordered: Vec<&str> = Vec::new();
+    for key in PRIORITY_KEYS {
+        if args.contains_key(*key) && !is_sensitive_or_omitted_key(key) {
+            ordered.push(*key);
+        }
+    }
+    let mut rest: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ordered.contains(k) && !is_sensitive_or_omitted_key(k))
+        .collect();
+    rest.sort_unstable();
+    ordered.extend(rest);
+
+    let mut lines = Vec::new();
+    let mut shown = 0usize;
+    for key in ordered {
+        if lines.len() >= 5 {
+            break;
+        }
+        let key_label = sanitize_inline(&humanize_slug(key), 40);
+        if key_label.is_empty() {
+            continue;
+        }
+        if let Some(val) = args.get(key).and_then(format_inline_value) {
+            lines.push(format!("• {key_label}: {val}"));
+            shown += 1;
+        }
+    }
+    let omitted = args.len().saturating_sub(shown);
+    if omitted > 0 {
+        let label = if lines.is_empty() {
+            format!(
+                "• ({omitted} {} — open View request to inspect)",
+                if omitted == 1 { "field" } else { "fields" }
+            )
+        } else {
+            format!(
+                "• (+{omitted} more {} — open View request to inspect)",
+                if omitted == 1 { "field" } else { "fields" }
+            )
+        };
+        lines.push(label);
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn is_direct_message_channel(channel: &str) -> bool {
+    channel.starts_with('D')
+}
+
 fn section(text: impl Into<String>) -> Value {
     json!({"type":"section","text":{"type":"plain_text","text":text.into()}})
 }
-fn details_button(id: &str) -> Value {
-    json!({"type":"section","text":{"type":"plain_text","text":"View the request details privately."},"accessory":{"type":"button","action_id":"permission_details","text":{"type":"plain_text","text":"View request"},"value":id}})
+fn details_accessory(id: &str) -> Value {
+    json!({"type":"button","action_id":"permission_details","text":{"type":"plain_text","text":"View request"},"value":id})
 }
-const REMEMBERED_OPTIONS_HELP: &str = "Remember covers matching requests. Different commands can still ask. To stop individual prompts, choose Automatic in your agent's approval settings, when supported.";
+const REMEMBERED_OPTIONS_HELP: &str = "Always choices ask the agent to remember matching requests (exact scope is shown in View request). Manage saved rules in your agent's approval settings.";
 const DETAILS_LIMIT: usize = 24000;
 const DETAILS_SHORTENED: &str = "Some details are shortened. Do not approve unless you can understand the complete request. The connector owner can inspect the full request in its dashboard.";
 
 fn option_label(option: &Value, options: &[Value], index: usize) -> String {
     let label = match option["kind"].as_str() {
-        Some("allow_once") => "Allow this request",
+        Some("allow_once") => "Allow once",
         Some("reject_once") => "Deny",
-        Some("allow_always") => "Remember matching action",
-        Some("reject_always") => "Block matching action",
+        Some("allow_always") => "Always allow",
+        Some("reject_always") => "Always deny",
         _ => "Review choice",
     };
     // Do not collapse multiple producer choices of the same kind. The number
@@ -457,7 +730,7 @@ fn details_view(p: &Value) -> Value {
     let tool = &p["request"]["toolCall"];
     let pending = p["status"] == "pending";
     let mut blocks = vec![
-        section(summary(tool)),
+        section(raw_summary(tool)),
         section(if pending {
             "Waiting for your decision. Close this view to choose on the original message. Any permission duration is described by the agent below."
         } else {
@@ -555,23 +828,47 @@ fn details_view(p: &Value) -> Value {
     json!({"type":"modal","title":{"type":"plain_text","text":"Review request"},"close":{"type":"plain_text","text":"Back to request"},"blocks":blocks})
 }
 
-fn pending_blocks(id: &str, tool: &Value, options: &[Value], remaining: i64) -> Vec<Value> {
+fn pending_blocks(
+    id: &str,
+    channel: &str,
+    tool: &Value,
+    options: &[Value],
+    remaining: i64,
+) -> Vec<Value> {
+    let raw_header = if is_direct_message_channel(channel)
+        && let Some(preview) = dm_summary_lines(tool)
+    {
+        format!("Approval needed: {}\n{preview}", summary(tool))
+    } else {
+        format!("Approval needed: {}", summary(tool))
+    };
+    let header: String = if raw_header.chars().count() > 2800 {
+        let mut cut: String = raw_header.chars().take(2799).collect();
+        cut.push('…');
+        cut
+    } else {
+        raw_header
+    };
     let mut blocks = vec![
-        section(format!("Approval needed\n{}", summary(tool))),
-        details_button(id),
+        json!({
+            "type": "section",
+            "text": {"type": "plain_text", "text": header},
+            "accessory": details_accessory(id),
+        }),
         section(format!(
-            "Respond within about {}. This is the time to answer, not the permission duration. Requests in this turn share the same response time.",
+            "Respond within about {}. This is the time to reply, not how long permission lasts.",
             remaining_wait_label(remaining)
         )),
     ];
     if has_remembered_options(&json!(options)) {
         blocks.push(section(REMEMBERED_OPTIONS_HELP));
     }
+    let mut elements = Vec::with_capacity(options.len() + 1);
     for (index, option) in options.iter().enumerate() {
         let label = option_label(option, options, index);
         let mut button = json!({
             "type": "button",
-            "action_id": "acp_permission",
+            "action_id": format!("acp_permission:{index}"),
             "text": {"type": "plain_text", "text": label},
             "accessibility_label": label,
             "value": format!("{id}:{index}"),
@@ -585,9 +882,16 @@ fn pending_blocks(id: &str, tool: &Value, options: &[Value], remaining: i64) -> 
             }
             _ => {}
         }
-        blocks.push(json!({"type":"actions","elements":[button]}));
+        elements.push(button);
     }
-    blocks.push(json!({"type":"actions","elements":[{"type":"button","action_id":"acp_permission","text":{"type":"plain_text","text":"Cancel request"},"value":format!("{id}:cancel")}]}));
+    elements.push(json!({
+        "type": "button",
+        "action_id": "acp_permission:cancel",
+        "text": {"type": "plain_text", "text": "Cancel"},
+        "accessibility_label": "Cancel",
+        "value": format!("{id}:cancel"),
+    }));
+    blocks.push(json!({"type": "actions", "elements": elements}));
     blocks
 }
 
@@ -610,23 +914,19 @@ fn closed_card(
 ) -> (String, Vec<Value>) {
     let outcome = match (status, selected_kind) {
         ("approved", Some("allow_always")) => {
-            "Remember matching action selected. Manage the rule in the agent's settings."
+            "Always allow selected. Manage saved rules in your agent's approval settings."
         }
-        ("denied", Some("reject_always")) => {
-            "Block matching action selected. No permission granted."
-        }
-        ("approved", _) => "Approved for this request. Execution is not confirmed here.",
-        ("denied", _) => "Declined. This request granted no permission.",
-        ("expired", _) => {
-            "Expired without approval. Ask the agent to try again when you are ready; a fresh request is required."
-        }
-        _ => "Cancelled. This request granted no permission.",
+        ("denied", Some("reject_always")) => "Always deny selected. No permission granted.",
+        ("approved", _) => "Approved once. Permission sent to the agent.",
+        ("denied", _) => "Declined. No permission granted.",
+        ("expired", _) => "Expired without approval. Ask the agent to try again when ready.",
+        _ => "Cancelled. No permission granted.",
     };
     let text = format!("{}\n{outcome}", summary(tool));
     (
         text.clone(),
         vec![
-            json!({"type":"section","text":{"type":"plain_text","text":text},"accessory":details_button(id)["accessory"]}),
+            json!({"type":"section","text":{"type":"plain_text","text":text},"accessory":details_accessory(id)}),
         ],
     )
 }
@@ -836,7 +1136,7 @@ pub async fn request(
     };
     crate::work_status::changed(home);
     let slack = Slack::new(c, c.secrets(home)?)?;
-    let blocks = pending_blocks(&id, &params["toolCall"], &options, remaining);
+    let blocks = pending_blocks(&id, channel, &params["toolCall"], &options, remaining);
     let mut post = json!({"channel":channel,"client_msg_id":id,"text":"Agent permission needs your decision","blocks":blocks,"metadata":{"event_type":"acp_permission","event_payload":{"id":id}},"unfurl_links":false,"unfurl_media":false});
     if !thread.is_empty() {
         post["thread_ts"] = json!(thread);
@@ -893,12 +1193,17 @@ mod tests {
         assert!(
             closed_card("id", "approved", &tool, None)
                 .0
-                .contains("Execution is not confirmed here")
+                .contains("Approved once")
+        );
+        assert!(
+            closed_card("id", "approved", &tool, Some("allow_always"))
+                .0
+                .contains("Always allow selected")
         );
         assert!(
             closed_card("id", "expired", &tool, None)
                 .0
-                .contains("fresh request")
+                .contains("try again")
         );
     }
     fn example_permission() -> Value {
@@ -914,37 +1219,36 @@ mod tests {
         let options = permission["request"]["options"].as_array().unwrap();
         let pending = pending_blocks(
             "request",
+            "C12345",
             &permission["request"]["toolCall"],
             options,
             900000,
         );
         let card = json!(pending).to_string();
-        assert!(card.contains("not the permission duration"));
+        assert!(card.contains("not how long permission lasts"));
         assert!(!card.contains("Type: other"));
         assert!(!card.contains("file-access settings"));
-        let buttons: Vec<_> = pending
+        let action_block = pending
             .iter()
-            .filter(|v| v["type"] == "actions")
-            .map(|v| &v["elements"][0])
-            .collect();
+            .find(|v| v["type"] == "actions")
+            .expect("actions row");
+        let buttons = action_block["elements"].as_array().unwrap();
         assert_eq!(
             buttons
                 .iter()
                 .map(|v| v["text"]["text"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec![
-                "Allow this request",
-                "Deny",
-                "Remember matching action",
-                "Cancel request"
-            ]
+            vec!["Allow once", "Deny", "Always allow", "Cancel"]
         );
+        assert_eq!(buttons[0]["style"], "primary");
+        assert_eq!(buttons[1]["style"], "danger");
         for (index, button) in buttons.iter().take(3).enumerate() {
             assert_eq!(button["value"], format!("request:{index}"));
-            assert_eq!(button["action_id"], "acp_permission");
+            assert_eq!(button["action_id"], format!("acp_permission:{index}"));
             assert!(button["text"]["text"].as_str().unwrap().chars().count() <= 30);
             assert_eq!(button["accessibility_label"], button["text"]["text"]);
         }
+        assert_eq!(buttons[3]["action_id"], "acp_permission:cancel");
         let modal = details_view(&permission);
         let text = modal["blocks"]
             .as_array()
@@ -1004,8 +1308,10 @@ mod tests {
         for block in modal["blocks"].as_array().unwrap() {
             assert_eq!(block["text"]["type"], "plain_text");
         }
+        // In a shared channel, NO rawInput/content/location text ever appears on the card.
         let public = json!(pending_blocks(
             "id",
+            "C12345",
             &p["request"]["toolCall"],
             p["request"]["options"].as_array().unwrap(),
             1000
@@ -1013,6 +1319,88 @@ mod tests {
         .to_string();
         assert!(!public.contains("PRIVATE_"));
         assert!(!public.contains("<@everyone>"));
+        // Even in a 1:1 DM, sensitive keys (like "secret") are redacted from the inline summary.
+        let dm = json!(pending_blocks(
+            "id",
+            "D12345",
+            &p["request"]["toolCall"],
+            p["request"]["options"].as_array().unwrap(),
+            1000
+        ))
+        .to_string();
+        assert!(!dm.contains("PRIVATE_SECRET"));
+    }
+    #[test]
+    fn dm_cards_show_humanized_title_and_inline_summary_while_channels_keep_arguments_private() {
+        let tool = json!({
+            "toolCallId": "mcp-1",
+            "title": "google-workspace / gmail_send_message",
+            "rawInput": {
+                "server": "google-workspace",
+                "tool": "gmail_send_message",
+                "arguments": {
+                    "account": "krabach",
+                    "to": "alice@example.com",
+                    "subject": "Holiday dinner plans",
+                    "x-api-key": "DO_NOT_LEAK_TOKEN",
+                    "url": "https://user:pass@secret.example.com/?token=123",
+                    "extra_note": "See you at 6pm"
+                }
+            }
+        });
+        let opts = vec![
+            json!({"optionId": "once", "kind": "allow_once", "name": "Allow once"}),
+            json!({"optionId": "always", "kind": "allow_always", "name": "Always allow"}),
+            json!({"optionId": "deny", "kind": "reject_once", "name": "Decline"}),
+        ];
+        let dm_blocks = pending_blocks("id", "D0999", &tool, &opts, 300_000);
+        let dm_text = json!(dm_blocks).to_string();
+        assert!(dm_text.contains("Gmail send message (google-workspace)"));
+        assert!(dm_text.contains("Account: krabach"));
+        assert!(dm_text.contains("To: alice@example.com"));
+        assert!(dm_text.contains("Subject: Holiday dinner plans"));
+        assert!(dm_text.contains("+2 more fields"));
+        assert!(!dm_text.contains("DO_NOT_LEAK_TOKEN"));
+        assert!(!dm_text.contains("secret.example.com"));
+        // Modal retains raw exact tool title so exact tool identity is never lost.
+        let modal_text = details_view(
+            &json!({"status": "pending", "request": {"toolCall": tool, "options": opts}}),
+        )
+        .to_string();
+        assert!(modal_text.contains("google-workspace / gmail_send_message"));
+
+        // Non-MCP rawInput (e.g. workspace_write with path/content) stays out of DM cards too.
+        let ws_tool = json!({
+            "toolCallId": "ws-1",
+            "title": "Write file",
+            "rawInput": {"path": "/home/user/secret.txt", "content": "Explicitly approved"}
+        });
+        let ws_dm = json!(pending_blocks("id", "D0999", &ws_tool, &opts, 300_000)).to_string();
+        assert!(!ws_dm.contains("Explicitly approved"));
+        assert!(!ws_dm.contains("/home/user/secret.txt"));
+
+        // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
+        let hostile_tool = json!({
+            "toolCallId": "mcp-2",
+            "title": "srv / act_now",
+            "rawInput": {
+                "server": "srv",
+                "tool": "act_now",
+                "arguments": {
+                    format!("k\n\u{202e}{}", "z".repeat(4000)): "val\u{2028}injected"
+                }
+            }
+        });
+        let hostile_blocks = pending_blocks("id", "D0999", &hostile_tool, &opts, 300_000);
+        let header_text = hostile_blocks[0]["text"]["text"].as_str().unwrap();
+        assert!(header_text.chars().count() <= 2800);
+        assert!(!header_text.contains('\u{202e}') && !header_text.contains('\u{2028}'));
+
+        let chan_text = json!(pending_blocks("id", "C0999", &tool, &opts, 300_000)).to_string();
+        assert!(chan_text.contains("Gmail send message (google-workspace)"));
+        assert!(!chan_text.contains("alice@example.com"));
+        assert!(!chan_text.contains("Holiday dinner plans"));
+        assert!(!chan_text.contains("DO_NOT_LEAK_TOKEN"));
     }
     #[test]
     fn custom_choices_keep_distinct_positions_and_full_private_wording() {
@@ -1023,17 +1411,12 @@ mod tests {
             {"optionId":"never","kind":"reject_always","name":"Never allow this exact scope again"}
         ]);
         let opts = p["request"]["options"].as_array().unwrap();
-        let blocks = pending_blocks("id", &p["request"]["toolCall"], opts, 1000);
-        let buttons: Vec<_> = blocks.iter().filter(|b| b["type"] == "actions").collect();
-        assert_eq!(
-            buttons[0]["elements"][0]["text"]["text"],
-            "Allow this request · 1"
-        );
-        assert_eq!(
-            buttons[1]["elements"][0]["text"]["text"],
-            "Allow this request · 2"
-        );
-        assert_eq!(buttons[1]["elements"][0]["value"], "id:1");
+        let blocks = pending_blocks("id", "C12345", &p["request"]["toolCall"], opts, 1000);
+        let action_block = blocks.iter().find(|b| b["type"] == "actions").unwrap();
+        let buttons = action_block["elements"].as_array().unwrap();
+        assert_eq!(buttons[0]["text"]["text"], "Allow once · 1");
+        assert_eq!(buttons[1]["text"]["text"], "Allow once · 2");
+        assert_eq!(buttons[1]["value"], "id:1");
         let modal = details_view(&p).to_string();
         for option in opts {
             assert!(modal.contains(option["name"].as_str().unwrap()));
