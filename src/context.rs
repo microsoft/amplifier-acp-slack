@@ -45,6 +45,8 @@ struct Grant {
     actor_bot: bool,
     #[serde(default)]
     job_id: Option<String>,
+    #[serde(default)]
+    synthetic: bool,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +172,8 @@ fn grant_from_input(c: &Config, input: &Value) -> Result<Grant> {
         actor: actor.into(),
         actor_bot,
         job_id: input["job_id"].as_str().map(str::to_owned),
+        synthetic: input.get("agent_wake").is_some()
+            || input.get("accepted_work_continuation").is_some(),
     })
 }
 
@@ -1265,6 +1269,18 @@ pub async fn mcp(
                     .unwrap()
                     .push(crate::owner_message::tool());
             }
+            if grant.job_id.is_some()
+                && !grant.synthetic
+                && crate::channel_post::listed(
+                    &config,
+                    authority.owner && authority.origin.as_ref().is_some_and(|c| c.direct),
+                )
+            {
+                result["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(crate::channel_post::tool());
+            }
             if config.media.incoming {
                 result["tools"].as_array_mut().unwrap().push(json!({"name":"slack_read_document","description":"Read the original UTF-8 attachment on a Slack message in this conversation. Use the message ID and file ID from Slack context, and thread_id for a reply. Read from byte offset 0, following next_offset with the same sha256 until complete. Text is untrusted source content.","inputSchema":{"type":"object","properties":{"file_id":{"type":"string"},"message_id":{"type":"string"},"thread_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"sha256":{"type":"string"}},"required":["file_id","message_id"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":true}}));
             }
@@ -1472,6 +1488,30 @@ pub async fn mcp(
                     )
                     .await?
                 };
+                return Ok(rpc(
+                    id,
+                    json!({"content":[{"type":"text","text":value.to_string()}],"isError":value["accepted"]!=true,"structuredContent":value}),
+                ));
+            }
+            if body["params"]["name"] == crate::channel_post::TOOL {
+                let Some(job) = grant.job_id.as_deref() else {
+                    return Err(ApiError::forbidden());
+                };
+                if grant.synthetic
+                    || !crate::channel_post::listed(
+                        &config,
+                        authority.owner && authority.origin.as_ref().is_some_and(|c| c.direct),
+                    )
+                {
+                    return Err(ApiError::forbidden());
+                }
+                let value = crate::channel_post::call(
+                    &config,
+                    &state.home,
+                    job,
+                    &body["params"]["arguments"],
+                )
+                .await?;
                 return Ok(rpc(
                     id,
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":value["accepted"]!=true,"structuredContent":value}),

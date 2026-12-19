@@ -41,6 +41,8 @@ pub mod handoff;
 
 pub mod huddles;
 
+pub mod channel_post;
+
 pub mod owner_message;
 
 pub mod reconnect;
