@@ -1,10 +1,9 @@
 //! Fixed, installation-owned native service. No caller-selected service, command,
 //! or URL is accepted. A lost response is reconciled from the same request; it is
 //! never permission to repeat registration or start.
-use crate::{
-    config::{AuthMode, Config, WebTransport},
-    desktop, native_update,
-};
+#[cfg(test)]
+use crate::config::{AuthMode, WebTransport};
+use crate::{config::Config, desktop, native_update};
 use amplifier_native_platform::{
     self as platform,
     installation::{self, ActionOutcome, Service, ServiceAction, ServiceManager},
@@ -91,8 +90,7 @@ fn binding(home: &Path, update: Option<UpdateLaunch>) -> Result<Binding> {
         marker["id"] == c.id
             && marker["update_owner"] == "installation"
             && marker["manager_owner"] == OWNER
-            && c.server.auth_mode == AuthMode::LocalPassword
-            && c.server.web_transport == WebTransport::LocalHttp,
+            && c.server.is_native_loopback(),
         "This home was not created for the native manager; existing installation preserved"
     );
     ensure!(

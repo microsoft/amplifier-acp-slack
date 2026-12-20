@@ -8,7 +8,7 @@ On Mac and Linux, guided Slack authorization downloads the fixed, checksum-verif
 
 ## Existing installations
 
-Linux PAM and HTTPS remain the defaults for explicit `init` and installer-created installations. Opening an existing installation preserves its owner, authentication, network settings, credentials, sessions and update ownership. Fresh native app installations use a local connector password and an exact loopback HTTP address; the browser does not require a locally generated certificate. This address does not expose the service over the LAN. A required local API proof binds its identity and origin before any local management credential is sent, on the same connection.
+Linux PAM and HTTPS remain the defaults for explicit `init` and installer-created installations. Opening an existing installation preserves its owner, authentication, network settings, credentials, sessions and update ownership. Fresh native app installations default to a local connector password and an exact loopback HTTP address; the browser does not require a locally generated certificate. This address does not expose the service over the LAN, and a required local API proof binds its identity and origin before any local management credential is sent, on the same connection. Passing `--tls` to `native-setup` instead provisions a per-installation local CA (`tls/root-ca.crt`) and loopback HTTPS certificate (`web_transport: "https"`), and the local API client pins exclusively to that installation CA. Both native loopback transports accept `context.enabled: true` offline before first start and auto-populate their exact `127.0.0.1:<port>` origin on startup.
 
 A native app is installed under the current user's private application data directory, with a `default` installation folder. `--home` selects a separate installation explicitly. Existing folders are not overwritten. The downloaded app keeps setup dependencies within that installation; it does not install Python or the Slack CLI system-wide.
 
@@ -27,16 +27,18 @@ An installation with externally enrolled saved-connection/update controls keeps 
 ### Finite installation for a local setup app
 
 An owner-local setup app such as Observatory can run the verified download's
-`acp-slack-adapter --home NEW_PRIVATE_HOME native-setup`. This creates the same
+`acp-slack-adapter --home NEW_PRIVATE_HOME native-setup` (add `--tls` to provision
+a per-installation local CA and loopback HTTPS certificate). This creates the same
 private native installation as first launch and then exits. It does not start
 the server, open a browser, register startup, select an agent, authorize Slack,
 or send a message. Every existing destination is refused without replacement.
 The JSON result uses `com.microsoft.amplifier.slack-native-setup/1` and reports
 the installation `id`, canonical `home`, installed `executable`, `version`,
-`created: true`, `serving: false`, and an `installation-local-cli` management
-descriptor. It contains no first-account URL or credential. A lost result is
-not evidence of an absent installation: inspect the saved identity before
-continuing; do not delete and recreate the home.
+`web_transport` (`local_http` or `https`), optional `trust_certificate_file`
+(present when `--tls` is used), `created: true`, `serving: false`, and an
+`installation-local-cli` management descriptor. It contains no first-account URL
+or credential. A lost result is not evidence of an absent installation: inspect
+the saved identity before continuing; do not delete and recreate the home.
 
 The local setup app then launches that installation with `--home HOME
 --no-browser`, retaining its normal background lifecycle. It invokes the

@@ -401,9 +401,7 @@ pub async fn first_account(
 ) -> ApiResult<Response> {
     same_origin(&state, &headers)?;
     let config = state.instance_config();
-    if config.server.auth_mode != AuthMode::LocalPassword
-        || config.server.web_transport != WebTransport::LocalHttp
-    {
+    if !config.server.is_native_loopback() {
         return Err(ApiError::forbidden());
     }
     if state.home.join("secrets/local-password").exists() {

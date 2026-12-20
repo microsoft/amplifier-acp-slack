@@ -1,8 +1,10 @@
 //! Fixed published-bundle updates for a native installation. External enrollment
 //! retains update ownership; caller-provided commands, paths and URLs are refused.
+#[cfg(test)]
+use crate::config::{AuthMode, WebTransport};
 use crate::{
     auth,
-    config::{self, AuthMode, Config, WebTransport},
+    config::{self, Config},
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -26,8 +28,7 @@ fn allowed(home: &Path) -> Result<()> {
     let c = Config::load(home)?;
     let marker = read(&home.join("native-installation.json"))?;
     ensure!(
-        c.server.auth_mode == AuthMode::LocalPassword
-            && c.server.web_transport == WebTransport::LocalHttp
+        c.server.is_native_loopback()
             && marker["id"] == c.id
             && marker["update_owner"] == "installation",
         "This installation is not managed by the native app"
