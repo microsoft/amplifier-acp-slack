@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.18.5
+
+Adds verified owner-DM cross-channel relay (`slack_post_channel`), consumer-grade
+approval cards (horizontal action row, humanized titles, and redacted 1:1 DM
+summaries), `slack.main_channel_replies` for non-huddle channels, ambient group
+`pass` handling, headless restart resilience after `setup_complete`, typed Free
+workspace CLI refusal diagnostics, out-of-band wake MCP support, and opt-in
+native autostart & crash recovery. See [release notes](docs/releases/0.18.5.md).
+
 ## 0.18.4
 
 New connector-managed HTTPS server certificates include the Authority Key
