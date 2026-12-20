@@ -274,7 +274,15 @@ def finite_setup(binary,root,env):
     refused=subprocess.run([str(binary),'--home',str(occupied),'native-setup'],env=env,capture_output=True,text=True,encoding='utf-8',timeout=20)
     assert refused.returncode!=0 and list(occupied.iterdir())==[occupied/'owner-data']
     assert (occupied/'owner-data').read_bytes()==b'preserve me'
-    return ['finite native setup exits without starting service or exposing credentials','repeated native setup preserves exact existing installation','native setup refuses unrelated existing folder']
+    tls_home=root/'finite setup tls'
+    tls_created=subprocess.run([str(binary),'--home',str(tls_home),'native-setup','--tls'],env=env,capture_output=True,text=True,encoding='utf-8',timeout=60)
+    assert tls_created.returncode==0,tls_created.stderr
+    tls_receipt=json.loads(tls_created.stdout)
+    tls_config=json.loads((tls_home/'adapter.json').read_text(encoding='utf-8'))
+    assert tls_receipt['web_transport']=='https' and tls_config['server']['web_transport']=='https'
+    assert (tls_home/'tls/root-ca.crt').is_file() and (tls_home/'tls/cert.pem').is_file()
+    assert exact_path_identity(tls_receipt['trust_certificate_file'],tls_home/'tls/root-ca.crt')
+    return ['finite native setup exits without starting service or exposing credentials','repeated native setup preserves exact existing installation','native setup refuses unrelated existing folder','native setup --tls provisions local CA and loopback TLS certs']
 
 @contextmanager
 def retained_fixture_root():

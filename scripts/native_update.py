@@ -1,7 +1,7 @@
 """Fixed native Slack release worker. Private stdin-free invocation: home + plan UUID.
 No arbitrary commands, URLs, host operations, model calls, or state rollback.
 """
-import contextlib, hashlib, hmac, http.client, io, json, ntpath, os, platform, shutil, sqlite3, subprocess, sys, tarfile, time, urllib.request, uuid, zipfile
+import contextlib, hashlib, hmac, http.client, io, json, ntpath, os, platform, shutil, sqlite3, ssl, subprocess, sys, tarfile, time, urllib.request, uuid, zipfile
 from pathlib import Path, PurePosixPath
 REPO='microsoft/amplifier-acp-slack'
 CRITICAL={'stopping','swapping','verifying','rolling_back','recovery_required'}
@@ -174,7 +174,10 @@ class Worker:
         if self.job['id']!=self.id or read(self.root/'active.json')['id']!=self.id:raise RuntimeError('invalid_plan')
     def guard_ownership(self):
         cfg=read(self.home/'adapter.json');marker=read(self.home/'native-installation.json')
-        if cfg['server'].get('auth_mode')!='local_password' or cfg['server'].get('web_transport')!='local_http' or marker.get('id')!=cfg['id'] or marker.get('update_owner')!='installation':raise RuntimeError('native_owner_required')
+        wt=cfg['server'].get('web_transport')
+        bind=cfg['server'].get('bind','127.0.0.1')
+        native_loopback=cfg['server'].get('auth_mode')=='local_password' and bind=='127.0.0.1' and wt in ('local_http','https')
+        if not native_loopback or marker.get('id')!=cfg['id'] or marker.get('update_owner')!='installation':raise RuntimeError('native_owner_required')
         if (self.home/'saved-connections.json').exists() or (self.home/'updates/registered-service.json').exists():raise RuntimeError('externally_managed_update')
         owner=marker.get('manager_owner')
         if owner is not None and owner!=MANAGER_OWNER:raise RuntimeError('native_manager_owner_unknown')
@@ -186,8 +189,22 @@ class Worker:
         self.job.update(values,updated_at=int(time.time()*1000));write(self.file,self.job)
     def api(self,path,body=None):
         config=read(self.home/'adapter.json');origin=config['server']['public_url'];port=config['server']['port']
+        wt=config['server'].get('web_transport')
+        token=(self.home/'secrets/control-token').read_text().strip()
+        if wt=='https':
+            if origin!='https://127.0.0.1:'+str(port):raise RuntimeError('invalid_local_origin')
+            ca=self.home/'tls/root-ca.crt'
+            if not ca.is_file():raise RuntimeError('missing_local_ca')
+            ctx=ssl.create_default_context(cafile=str(ca))
+            connection=http.client.HTTPSConnection('127.0.0.1',port,timeout=6,context=ctx)
+            try:
+                connection.request('POST' if body is not None else 'GET','/api/v1/'+path,body=None if body is None else json.dumps(body),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+                response=connection.getresponse();value=json.loads(response.read(2*1024*1024+1))
+                if response.status!=200:raise RuntimeError('local_operation_refused')
+                return value
+            finally:connection.close()
         if origin!='http://127.0.0.1:'+str(port):raise RuntimeError('invalid_local_origin')
-        token=(self.home/'secrets/control-token').read_text().strip();nonce=os.urandom(32).hex();connection=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
+        nonce=os.urandom(32).hex();connection=http.client.HTTPConnection('127.0.0.1',port,timeout=6)
         try:
             connection.request('GET','/api/v1/local-proof?nonce='+nonce);response=connection.getresponse();proof=json.loads(response.read(4097))
             expected=hmac.new(token.encode(),f"acp-slack-adapter.local-proof/1\n{config['id']}\n{origin}\n{nonce}".encode(),hashlib.sha256).hexdigest()

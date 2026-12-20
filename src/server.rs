@@ -201,7 +201,7 @@ async fn security_headers(
     {
         request.headers_mut().insert(header::HOST, value);
     }
-    if state.instance_config().server.web_transport == WebTransport::LocalHttp {
+    if state.instance_config().server.is_native_loopback() {
         let expected = format!("127.0.0.1:{}", state.instance_config().server.port);
         if request
             .headers()
@@ -1019,7 +1019,7 @@ async fn openapi(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiR
     Ok(Json(openapi_value()))
 }
 
-fn cert_names(bind: IpAddr) -> Vec<String> {
+pub(crate) fn cert_names(bind: IpAddr) -> Vec<String> {
     let mut names = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     if !bind.is_unspecified() {
         names.push(bind.to_string());
@@ -1037,7 +1037,7 @@ fn cert_names(bind: IpAddr) -> Vec<String> {
     names.dedup();
     names
 }
-fn prepare_tls(home: &FsPath, id: &str, names: Vec<String>) -> Result<()> {
+pub(crate) fn prepare_tls(home: &FsPath, id: &str, names: Vec<String>) -> Result<()> {
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
         KeyPair, KeyUsagePurpose,
@@ -1201,6 +1201,19 @@ async fn serve_inner(home: PathBuf, open_browser: bool, managed: bool) -> Result
             c.revision += 1;
             c.save(&state.home)?;
         }
+    } else if state.instance_config().server.is_native_loopback() {
+        let mut c = state.config.write().unwrap();
+        let origin = format!("https://127.0.0.1:{port}");
+        let is_unset_or_loopback = c
+            .server
+            .public_url
+            .as_deref()
+            .is_none_or(|u| u.starts_with("https://127.0.0.1:"));
+        if is_unset_or_loopback && c.server.public_url.as_deref() != Some(&origin) {
+            c.server.public_url = Some(origin);
+            c.revision += 1;
+            c.save(&state.home)?;
+        }
     }
     let c = state.instance_config();
     let local_http = c.server.web_transport == WebTransport::LocalHttp;
@@ -1301,7 +1314,7 @@ async fn serve_inner(home: PathBuf, open_browser: bool, managed: bool) -> Result
     );
     if open_browser {
         crate::desktop::ready(&state.home, &c, true)?;
-    } else if local_http {
+    } else if c.server.is_native_loopback() {
         crate::desktop::ready(&state.home, &c, false)?;
     }
     let result = if local_http {

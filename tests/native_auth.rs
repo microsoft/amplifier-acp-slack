@@ -391,3 +391,148 @@ async fn local_api_connection_sequence(close_after_proof: bool) {
         );
     }
 }
+
+#[test]
+fn native_loopback_allows_offline_context_and_pam_requires_public_url() {
+    // 1. Default native LocalHttp permits enabling Conversation Context offline before first bind.
+    let dir_http = tempfile::tempdir().unwrap();
+    let mut cfg_http = Config::new("Native HTTP".into(), "owner".into());
+    cfg_http.server.auth_mode = AuthMode::LocalPassword;
+    cfg_http.server.web_transport = WebTransport::LocalHttp;
+    cfg_http.server.port = 0;
+    cfg_http.server.public_url = None;
+    cfg_http.context.enabled = true;
+    cfg_http.save(dir_http.path()).unwrap();
+    assert!(Config::load(dir_http.path()).unwrap().context.enabled);
+
+    // 2. Native loopback HTTPS (native-setup --tls) also permits Conversation Context before first bind.
+    let dir_tls = tempfile::tempdir().unwrap();
+    let mut cfg_tls = Config::new("Native TLS".into(), "owner".into());
+    cfg_tls.server.auth_mode = AuthMode::LocalPassword;
+    cfg_tls.server.web_transport = WebTransport::Https;
+    cfg_tls.server.bind = "127.0.0.1".into();
+    cfg_tls.server.port = 0;
+    cfg_tls.server.public_url = None;
+    assert!(cfg_tls.server.is_native_loopback());
+    cfg_tls.context.enabled = true;
+    cfg_tls.save(dir_tls.path()).unwrap();
+    assert!(Config::load(dir_tls.path()).unwrap().context.enabled);
+
+    // 2b. Native loopback HTTPS rejects non-loopback public_url so Host and origin stay consistent.
+    cfg_tls.server.port = 8443;
+    cfg_tls.server.public_url = Some("https://elsewhere.example/".into());
+    assert!(cfg_tls.validate().is_err());
+    cfg_tls.server.public_url = Some("https://127.0.0.1:8443".into());
+    assert!(cfg_tls.validate().is_ok());
+
+    // 3. Non-native (PAM) HTTPS still strictly requires an explicit public_url for Conversation Context.
+    let mut cfg_pam = Config::new("Remote".into(), "owner".into());
+    cfg_pam.context.enabled = true;
+    assert!(cfg_pam.validate().is_err());
+}
+
+#[tokio::test]
+async fn native_loopback_tls_serves_https_and_auto_populates_public_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut cfg = Config::new("Native TLS Live".into(), "local-owner".into());
+    cfg.server.auth_mode = AuthMode::LocalPassword;
+    cfg.server.web_transport = WebTransport::Https;
+    cfg.server.bind = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.public_url = None;
+    cfg.context.enabled = true;
+    cfg.save(&home).unwrap();
+    drop(AppState::open(home.clone()).unwrap());
+    let token = "b".repeat(64);
+    acp_slack_adapter::config::private_write(
+        &home.join("secrets/first-account"),
+        serde_json::json!({
+            "token": token,
+            "expires_at": acp_slack_adapter::model::now_ms() + 600_000
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let serve_home = home.clone();
+    let handle = tokio::spawn(async move { server::serve(serve_home).await });
+    let mut endpoints = None;
+    for _ in 0..80 {
+        if let Ok(bytes) = std::fs::read(home.join("endpoints.json"))
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        {
+            endpoints = Some(v);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let endpoints = endpoints.expect("endpoints.json must be written on serve");
+    let base = endpoints["base_url"].as_str().unwrap().to_owned();
+    assert!(
+        base.starts_with("https://127.0.0.1:"),
+        "expected loopback https, got {base}"
+    );
+    assert!(home.join("tls/root-ca.crt").is_file());
+    assert!(home.join("tls/cert.pem").is_file());
+    let reloaded = Config::load(&home).unwrap();
+    assert_eq!(reloaded.server.public_url.as_deref(), Some(base.as_str()));
+    assert!(reloaded.context.enabled);
+
+    // local_api authenticates over HTTPS pinned exclusively to tls/root-ca.crt.
+    let status = acp_slack_adapter::desktop::local_api(&home, "GET", "status", None)
+        .await
+        .expect("local_api over local TLS should succeed");
+    assert_eq!(status["id"], reloaded.id);
+
+    // Headless readiness URL must stay free of setup credentials, while browser launch
+    // carries the one-time /#setup=<token> handoff and passes loopback browser validation.
+    let headless_url = acp_slack_adapter::desktop::ready_url(&home, &reloaded, false).unwrap();
+    assert_eq!(headless_url, base);
+    assert!(!headless_url.contains("#setup="));
+
+    let browser_url = acp_slack_adapter::desktop::ready_url(&home, &reloaded, true).unwrap();
+    assert!(browser_url.starts_with(&format!("{base}/#setup=")));
+    amplifier_native_platform::validate_local_url(&browser_url)
+        .expect("loopback HTTPS first-account URL must pass local browser validation");
+    let setup_token = browser_url
+        .split_once("/#setup=")
+        .expect("setup fragment")
+        .1
+        .to_owned();
+
+    // Complete browser first-account password creation over pinned HTTPS using that token.
+    let pinned_client = reqwest::Client::builder()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(&std::fs::read(home.join("tls/root-ca.crt")).unwrap())
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let first_acct = pinned_client
+        .post(format!("{base}/api/v1/auth/first-account"))
+        .header("Origin", &base)
+        .json(&serde_json::json!({
+            "setup_token": setup_token,
+            "password": "very-strong-local-password-123"
+        }))
+        .send()
+        .await
+        .expect("first-account POST over pinned HTTPS");
+    assert_eq!(first_acct.status(), StatusCode::OK);
+    assert!(home.join("secrets/local-password").is_file());
+
+    // A client without the installation CA must fail TLS verification.
+    let untrusted = reqwest::Client::new()
+        .get(format!("{base}/api/v1/status"))
+        .send()
+        .await;
+    assert!(
+        untrusted.is_err(),
+        "default trust store must reject private installation CA"
+    );
+
+    handle.abort();
+}

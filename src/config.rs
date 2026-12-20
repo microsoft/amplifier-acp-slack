@@ -219,6 +219,13 @@ pub struct ServerConfig {
     #[serde(default)]
     pub embed_origins: Vec<String>,
 }
+impl ServerConfig {
+    /// True for a native single-user installation bound strictly to 127.0.0.1
+    /// with local-password sign-in (either local HTTP or auto-provisioned local TLS).
+    pub fn is_native_loopback(&self) -> bool {
+        self.auth_mode == AuthMode::LocalPassword && self.bind == "127.0.0.1"
+    }
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
@@ -310,7 +317,7 @@ impl Config {
         );
         if self.context.enabled {
             ensure!(
-                self.server.public_url.is_some(),
+                self.server.public_url.is_some() || self.server.is_native_loopback(),
                 "Conversation context requires the connector's reachable HTTPS address"
             );
         }
@@ -463,6 +470,19 @@ impl Config {
                         && origin.trim_end_matches('/')
                             == format!("http://127.0.0.1:{}", self.server.port),
                     "Local HTTP must use this installation's exact loopback origin"
+                );
+            }
+        } else if self.server.is_native_loopback() {
+            ensure!(
+                self.server.embed_origins.is_empty(),
+                "Native local TLS cannot be embedded by other origins"
+            );
+            if let Some(origin) = &self.server.public_url {
+                ensure!(
+                    self.server.port > 0
+                        && origin.trim_end_matches('/')
+                            == format!("https://127.0.0.1:{}", self.server.port),
+                    "Native local TLS must use this installation's exact loopback HTTPS origin"
                 );
             }
         }

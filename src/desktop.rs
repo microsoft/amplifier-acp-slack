@@ -31,7 +31,10 @@ pub fn default_home() -> Result<PathBuf> {
 /// the same create-only bundle path as first launch, without serving or opening
 /// a browser. Keep private first-account/control capabilities out of the result.
 pub fn setup(home: &Path) -> Result<Value> {
-    create_inner(home, true)?;
+    setup_with_tls(home, false)
+}
+pub fn setup_with_tls(home: &Path, tls: bool) -> Result<Value> {
+    create_inner(home, true, tls)?;
     let home = std::fs::canonicalize(home)?;
     let config = Config::load(&home)?;
     let executable = home.join("bin").join(if cfg!(windows) {
@@ -39,7 +42,7 @@ pub fn setup(home: &Path) -> Result<Value> {
     } else {
         "acp-slack-adapter"
     });
-    Ok(json!({
+    let mut receipt = json!({
         "schema":"com.microsoft.amplifier.slack-native-setup/1",
         "created":true,
         "id":config.id,
@@ -47,19 +50,24 @@ pub fn setup(home: &Path) -> Result<Value> {
         "executable":executable,
         "version":env!("CARGO_PKG_VERSION"),
         "serving":false,
+        "web_transport":config.server.web_transport,
         "management":{
             "kind":"installation-local-cli",
             "api_version":"acp-slack-adapter.management/1",
             "relative_api_paths":true,
             "requires_running_connector":true
         }
-    }))
+    });
+    if config.server.web_transport == WebTransport::Https {
+        receipt["trust_certificate_file"] = json!(home.join("tls/root-ca.crt"));
+    }
+    Ok(receipt)
 }
 
 pub fn create(home: &Path) -> Result<()> {
-    create_inner(home, false)
+    create_inner(home, false, false)
 }
-fn create_inner(home: &Path, managed: bool) -> Result<()> {
+fn create_inner(home: &Path, managed: bool, tls: bool) -> Result<()> {
     ensure!(
         !home.exists(),
         "This folder already exists; choose a new installation folder"
@@ -79,8 +87,16 @@ fn create_inner(home: &Path, managed: bool) -> Result<()> {
             .unwrap_or_else(|_| "owner".into());
         let mut config = Config::new("Slack connection".into(), owner);
         config.server.auth_mode = AuthMode::LocalPassword;
-        config.server.web_transport = WebTransport::LocalHttp;
+        config.server.web_transport = if tls {
+            WebTransport::Https
+        } else {
+            WebTransport::LocalHttp
+        };
         config.save(&stage)?;
+        if tls {
+            let bind: std::net::IpAddr = config.server.bind.parse()?;
+            crate::server::prepare_tls(&stage, &config.id, crate::server::cert_names(bind))?;
+        }
         let mut marker = json!({"schema":1,"id":config.id,"update_owner":"installation"});
         if managed {
             marker["manager_owner"] = json!(crate::native_manager::OWNER);
@@ -193,7 +209,7 @@ pub async fn launch(home: PathBuf, open_browser: bool) -> Result<()> {
         Err(error) => Err(error.into()),
     }
 }
-pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
+pub fn ready_url(home: &Path, config: &Config, open_browser: bool) -> Result<String> {
     let endpoint: Value = serde_json::from_slice(&std::fs::read(home.join("endpoints.json"))?)?;
     let base = config
         .server
@@ -202,15 +218,15 @@ pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
         .or_else(|| endpoint["base_url"].as_str())
         .context("No connector address")?;
     let mut url = base.trim_end_matches('/').to_owned();
-    if config.server.web_transport == WebTransport::LocalHttp
+    if (config.server.web_transport == WebTransport::LocalHttp
+        || config.server.is_native_loopback())
         && !home.join("secrets/local-password").exists()
     {
         let first_account_path = home.join("secrets/first-account");
         if config.setup_complete {
             // Headless or API-configured installations that already completed Slack setup
             // may never create a browser local-password; an expired or missing initial
-            // setup link must not prevent restarting the connector. Never print the
-            // one-time setup token to stdout/logs when running headless (!open_browser).
+            // setup link must not prevent restarting the connector.
             if open_browser
                 && let Ok(bytes) = std::fs::read(&first_account_path)
                 && let Ok(setup) = serde_json::from_slice::<Value>(&bytes)
@@ -232,11 +248,21 @@ pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
                 token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid setup receipt"
             );
-            url.push_str(&format!("/#setup={token}"));
+            // Only hand off the one-time setup token when launching the browser;
+            // keep headless readiness output free of setup credentials.
+            if open_browser {
+                url.push_str(&format!("/#setup={token}"));
+            }
         }
     }
+    Ok(url)
+}
+pub fn ready(home: &Path, config: &Config, open_browser: bool) -> Result<()> {
+    let url = ready_url(home, config, open_browser)?;
     if open_browser {
-        if url.starts_with("https:") {
+        if config.server.is_native_loopback() {
+            platform::open_browser(&url)?;
+        } else if url.starts_with("https:") {
             platform::open_https_browser(&url)?;
         } else {
             platform::open_browser(&url)?;
@@ -357,6 +383,7 @@ pub async fn local_api(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(local_api_timeout(method, path))
+        .tls_built_in_root_certs(false)
         .add_root_certificate(reqwest::Certificate::from_pem(&std::fs::read(
             certificate,
         )?)?)

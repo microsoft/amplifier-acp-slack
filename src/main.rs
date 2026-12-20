@@ -25,7 +25,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Create a new private native installation and exit without starting it.
-    NativeSetup,
+    NativeSetup {
+        /// Provision a per-installation local TLS CA and loopback HTTPS certificate.
+        #[arg(long)]
+        tls: bool,
+    },
     /// Start this native installation through its own per-user manager.
     NativeStart {
         #[arg(long)]
@@ -191,7 +195,9 @@ async fn run(cli: Cli) -> Result<()> {
         .home
         .context("Supply --home with this adapter installation folder")?;
     match cli.command.expect("Command checked above") {
-        Action::NativeSetup => print(acp_slack_adapter::desktop::setup(&home)?)?,
+        Action::NativeSetup { tls } => {
+            print(acp_slack_adapter::desktop::setup_with_tls(&home, tls)?)?
+        }
         Action::NativeStart {
             request_id,
             update_plan,
