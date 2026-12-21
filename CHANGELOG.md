@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.18.6
+
+Adds optional `--tls` per-installation local CA & loopback HTTPS provisioning
+for `native-setup`, offline `context.enabled = true` support with automatic
+loopback `public_url` population on native installs, exclusive installation-CA
+pinning in `local_api` and `native_update.py`, loopback HTTPS browser
+first-account handoff, and credential-free headless `--no-browser` readiness
+output. See [release notes](docs/releases/0.18.6.md).
+
 ## 0.18.5
 
 Adds verified owner-DM cross-channel relay (`slack_post_channel`), consumer-grade
