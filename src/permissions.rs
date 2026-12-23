@@ -310,8 +310,9 @@ pub async fn details(home: &Path, c: &Config, slack: &Slack, payload: &Value) ->
 // approval authority. In shared channels, raw arguments, locations and scope
 // stay in the requester-only private modal, never in the room message. In 1:1
 // private DMs (channel IDs starting with 'D'), where the approver is the sole
-// human participant, a bounded, secret-redacted plain-text summary of MCP tool
-// arguments is shown inline alongside the full "View request" modal.
+// human participant, a bounded, secret-redacted plain-text summary of tool
+// arguments is shown inline (and retained on closed cards) alongside the full
+// "View request" modal.
 fn is_hidden_format_char(ch: char) -> bool {
     matches!(
         ch,
@@ -424,13 +425,38 @@ fn summary(tool: &Value) -> String {
     }
 }
 
-fn is_sensitive_or_omitted_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
+fn normalize_key(key: &str) -> String {
+    key.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if matches!(normalized.as_str(), "command" | "env" | "key") {
+        .collect()
+}
+
+fn is_sensitive_or_omitted_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    if matches!(
+        normalized.as_str(),
+        "command"
+            | "commands"
+            | "commandline"
+            | "cmd"
+            | "cmdline"
+            | "env"
+            | "envs"
+            | "envvars"
+            | "environment"
+            | "script"
+            | "key"
+            | "keys"
+            | "pin"
+            | "pincode"
+    ) {
+        return true;
+    }
+    if normalized.ends_with("key") || normalized.ends_with("keys") {
+        return true;
+    }
+    if normalized.contains("auth") && !matches!(normalized.as_str(), "author" | "authors") {
         return true;
     }
     [
@@ -446,7 +472,6 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "privatekey",
         "signingkey",
         "sshkey",
-        "auth",
         "cookie",
         "credential",
         "bearer",
@@ -454,115 +479,470 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "otp",
         "jwt",
         "header",
-        "url",
-        "uri",
+        "webhook",
+        "presigned",
+        "signedurl",
+        "signeduri",
+        "signature",
+        "encryption",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
 }
 
-fn format_inline_value(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => {
-            let clean = sanitize_inline(s, 110);
-            (!clean.is_empty()).then_some(clean)
+fn is_url_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    normalized.contains("url")
+        || normalized.contains("uri")
+        || matches!(
+            normalized.as_str(),
+            "link" | "links" | "href" | "endpoint" | "endpoints" | "dsn" | "origin"
+        )
+}
+
+fn is_non_mcp_allowed_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    matches!(
+        normalized.as_str(),
+        "path"
+            | "filepath"
+            | "file"
+            | "target"
+            | "destination"
+            | "source"
+            | "cwd"
+            | "workdir"
+            | "workingdirectory"
+            | "directory"
+            | "dir"
+            | "url"
+            | "uri"
+            | "urls"
+            | "uris"
+            | "query"
+            | "pattern"
+            | "glob"
+            | "action"
+            | "operation"
+            | "method"
+            | "mode"
+            | "name"
+            | "repo"
+            | "repository"
+            | "owner"
+            | "branch"
+            | "title"
+            | "summary"
+            | "description"
+    )
+}
+
+fn is_valid_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
         }
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
+        return if after.is_empty() {
+            true
+        } else if let Some(port) = after.strip_prefix(':') {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+        } else {
+            false
+        };
+    }
+    let (host, opt_port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if let Some(port) = opt_port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return false;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost") || host.contains('.')
+}
+
+fn has_secret_in_path_host(host_port: &str, path: &str) -> bool {
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .to_ascii_lowercase();
+    let path_lower = path.to_ascii_lowercase();
+    let is_discord = host == "discord.com"
+        || host.ends_with(".discord.com")
+        || host == "discordapp.com"
+        || host.ends_with(".discordapp.com");
+    host == "hooks.slack.com"
+        || host.ends_with(".webhook.office.com")
+        || (is_discord && path_lower.contains("/webhooks/"))
+}
+
+fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
+    let filtered: String = raw
+        .chars()
+        .filter(|ch| !is_hidden_format_char(*ch))
+        .collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let without_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let qf_tail = &rest[without_qf.len()..];
+    // Reject malformed userinfo containing `#` or `?` before `@` (e.g. `user:1234#x@host`).
+    if qf_tail.starts_with('#') && qf_tail.contains('@') {
+        return None;
+    }
+    if !without_qf.contains('/') && without_qf.contains(':') && qf_tail.contains('@') {
+        return None;
+    }
+    let (authority, raw_path) = match without_qf.find('/') {
+        Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+        None => (without_qf, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if !is_valid_host_port(host_port) {
+        return None;
+    }
+    // Strip path parameters such as `;jsessionid=...`.
+    let path = raw_path.split(';').next().unwrap_or("");
+    if has_secret_in_path_host(host_port, path) {
+        return None;
+    }
+    let origin = format!("{scheme}://{host_port}");
+    let has_path = !path.is_empty() && path != "/";
+    let formatted = if has_path {
+        format!("{origin}{path}")
+    } else {
+        origin.clone()
+    };
+    // Never truncate a host (even its final character when a path causes ellipsis truncation).
+    let origin_len = origin.chars().count();
+    let formatted_len = formatted.chars().count();
+    if origin_len > max_chars || (formatted_len > max_chars && origin_len >= max_chars) {
+        return None;
+    }
+    let clean = sanitize_inline(&formatted, max_chars);
+    (!clean.is_empty()).then_some(clean)
+}
+
+const MCP_PRIORITY_KEYS: &[&str] = &[
+    "account",
+    "to",
+    "recipients",
+    "cc",
+    "bcc",
+    "subject",
+    "title",
+    "summary",
+    "url",
+    "uri",
+    "response",
+    "status",
+    "action",
+    "query",
+    "calendar_id",
+    "event_id",
+    "start",
+    "end",
+    "label_ids",
+    "add_labels",
+    "remove_labels",
+    "message",
+    "body",
+    "text",
+];
+
+const NON_MCP_PRIORITY_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "file",
+    "target",
+    "destination",
+    "source",
+    "cwd",
+    "workdir",
+    "working_directory",
+    "directory",
+    "url",
+    "uri",
+    "query",
+    "pattern",
+    "glob",
+    "action",
+    "operation",
+    "method",
+    "mode",
+    "name",
+    "repo",
+    "owner",
+    "branch",
+    "title",
+    "summary",
+    "description",
+];
+
+fn ordered_summary_keys(map: &serde_json::Map<String, Value>, mcp: bool) -> Vec<&str> {
+    let priority = if mcp {
+        MCP_PRIORITY_KEYS
+    } else {
+        NON_MCP_PRIORITY_KEYS
+    };
+    let allowed = |k: &str| !is_sensitive_or_omitted_key(k) && (mcp || is_non_mcp_allowed_key(k));
+    let mut ordered: Vec<&str> = Vec::new();
+    for key in priority {
+        if let Some((actual, _)) = map.get_key_value(*key)
+            && allowed(actual)
+        {
+            ordered.push(actual.as_str());
+        }
+    }
+    let mut rest: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ordered.contains(k) && allowed(k))
+        .collect();
+    rest.sort_unstable();
+    ordered.extend(rest);
+    ordered
+}
+
+fn join_bounded_parts(
+    candidates: &[String],
+    total_count: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for (idx, item) in candidates.iter().enumerate() {
+        let item_len = item.chars().count();
+        let sep_len = if kept.is_empty() { 0 } else { 2 };
+        let remaining_after = total_count.saturating_sub(kept.len() + 1);
+        let suffix_len = if remaining_after > 0 {
+            format!(" (+{remaining_after} more)").chars().count()
+        } else {
+            0
+        };
+        if used + sep_len + item_len + suffix_len <= max_chars {
+            kept.push(item.as_str());
+            used += sep_len + item_len;
+        } else if kept.is_empty() && !item.contains("://") && idx == 0 {
+            // Non-URL first element can safely shorten while keeping room for suffix.
+            let budget = max_chars.saturating_sub(suffix_len);
+            let cut = sanitize_inline(item, budget);
+            if !cut.is_empty() {
+                let omitted = total_count.saturating_sub(1);
+                return Some(if omitted > 0 {
+                    format!("{cut} (+{omitted} more)")
+                } else {
+                    cut
+                });
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let omitted = total_count.saturating_sub(kept.len());
+    Some(if omitted > 0 {
+        format!("{} (+{omitted} more)", kept.join(", "))
+    } else {
+        kept.join(", ")
+    })
+}
+
+fn format_nested_object(
+    obj: &serde_json::Map<String, Value>,
+    mcp: bool,
+    depth: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if obj.is_empty() || depth > 2 {
+        return None;
+    }
+    let ordered = ordered_summary_keys(obj, mcp);
+    let mut parts = Vec::new();
+    for key in ordered {
+        if parts.len() >= 3 {
+            break;
+        }
+        let key_label = sanitize_inline(key, 24);
+        if key_label.is_empty() {
+            continue;
+        }
+        let val = obj
+            .get(key)
+            .and_then(|v| format_inline_value_for_key(key, v, mcp, depth, 44));
+        if let Some(val) = val {
+            parts.push(format!("{key_label}={val}"));
+        }
+    }
+    join_bounded_parts(&parts, obj.len(), max_chars)
+}
+
+fn sanitize_inline_string_value(s: &str, url_key: bool, max_chars: usize) -> Option<String> {
+    if url_key || s.contains("://") {
+        // Any value on a URL/URI key or containing a `://` scheme must parse as
+        // a safe network URL (host+path only); otherwise omit it to the modal.
+        sanitize_url_host_and_path(s, max_chars)
+    } else {
+        let clean = sanitize_inline(s, max_chars);
+        (!clean.is_empty()).then_some(clean)
+    }
+}
+
+fn format_inline_value_for_key(
+    key: &str,
+    v: &Value,
+    mcp: bool,
+    depth: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let url_key = is_url_key(key);
+    match v {
+        Value::String(s) => sanitize_inline_string_value(s, url_key, max_chars),
+        Value::Bool(b) if !url_key => Some(b.to_string()),
+        Value::Number(n) if !url_key => Some(n.to_string()),
         Value::Array(items) if !items.is_empty() => {
+            let item_limit = max_chars.min(48);
             let parts: Vec<String> = items
                 .iter()
                 .take(3)
                 .filter_map(|item| match item {
                     Value::String(s) => {
-                        let clean = sanitize_inline(s, 40);
-                        (!clean.is_empty()).then_some(clean)
+                        let limit = if url_key || s.contains("://") {
+                            item_limit
+                        } else {
+                            item_limit.min(40)
+                        };
+                        sanitize_inline_string_value(s, url_key, limit)
                     }
-                    Value::Number(n) => Some(n.to_string()),
-                    Value::Bool(b) => Some(b.to_string()),
+                    Value::Number(n) if !url_key => Some(n.to_string()),
+                    Value::Bool(b) if !url_key => Some(b.to_string()),
+                    Value::Object(obj) if !url_key && depth < 2 => {
+                        format_nested_object(obj, mcp, depth + 1, item_limit)
+                    }
                     _ => None,
                 })
                 .collect();
-            let hidden = items.len().saturating_sub(parts.len());
             if parts.is_empty() {
-                Some(format!("{} item(s)", items.len()))
-            } else if hidden > 0 {
-                Some(format!("{} (+{} more)", parts.join(", "), hidden))
+                (!url_key).then(|| format!("{} item(s)", items.len()))
             } else {
-                Some(parts.join(", "))
+                join_bounded_parts(&parts, items.len(), max_chars)
             }
+        }
+        Value::Object(obj) if !url_key && depth < 2 => {
+            format_nested_object(obj, mcp, depth + 1, max_chars)
         }
         _ => None,
     }
 }
 
+fn dm_location_paths(tool: &Value) -> Vec<String> {
+    tool.get("locations")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("path").and_then(Value::as_str))
+                .filter_map(|p| sanitize_inline_string_value(p, false, 110))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn dm_summary_lines(tool: &Value) -> Option<String> {
-    let raw = tool.get("rawInput")?.as_object()?;
-    // Only summarize explicit MCP tool-call argument bags (server + tool + arguments),
-    // keeping workspace file paths/content and arbitrary command arguments strictly in the modal.
-    if !(raw.get("server").and_then(Value::as_str).is_some()
-        && raw.get("tool").and_then(Value::as_str).is_some())
-    {
-        return None;
-    }
-    let args = raw.get("arguments")?.as_object()?;
-    if args.is_empty() {
-        return None;
-    }
-    const PRIORITY_KEYS: &[&str] = &[
-        "account",
-        "to",
-        "recipients",
-        "cc",
-        "bcc",
-        "subject",
-        "title",
-        "summary",
-        "response",
-        "status",
-        "action",
-        "query",
-        "calendar_id",
-        "event_id",
-        "start",
-        "end",
-        "label_ids",
-        "add_labels",
-        "remove_labels",
-        "message",
-        "body",
-        "text",
-    ];
-    let mut ordered: Vec<&str> = Vec::new();
-    for key in PRIORITY_KEYS {
-        if args.contains_key(*key) && !is_sensitive_or_omitted_key(key) {
-            ordered.push(*key);
-        }
-    }
-    let mut rest: Vec<&str> = args
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !ordered.contains(k) && !is_sensitive_or_omitted_key(k))
-        .collect();
-    rest.sort_unstable();
-    ordered.extend(rest);
+    let raw_obj = tool.get("rawInput").and_then(Value::as_object);
+    let is_mcp = raw_obj.is_some_and(|raw| {
+        raw.get("server").and_then(Value::as_str).is_some()
+            && raw.get("tool").and_then(Value::as_str).is_some()
+    });
+    let args = if is_mcp {
+        raw_obj.and_then(|raw| raw.get("arguments")?.as_object())
+    } else {
+        raw_obj
+    };
 
     let mut lines = Vec::new();
     let mut shown = 0usize;
-    for key in ordered {
-        if lines.len() >= 5 {
-            break;
-        }
-        let key_label = sanitize_inline(&humanize_slug(key), 40);
-        if key_label.is_empty() {
-            continue;
-        }
-        if let Some(val) = args.get(key).and_then(format_inline_value) {
-            lines.push(format!("• {key_label}: {val}"));
-            shown += 1;
+    let mut total_fields = 0usize;
+    let mut showed_path = false;
+
+    if let Some(args) = args {
+        total_fields = args.len();
+        for key in ordered_summary_keys(args, is_mcp) {
+            if lines.len() >= 5 {
+                break;
+            }
+            let key_label = sanitize_inline(&humanize_slug(key), 40);
+            if key_label.is_empty() {
+                continue;
+            }
+            if let Some(val) = args
+                .get(key)
+                .and_then(|v| format_inline_value_for_key(key, v, is_mcp, 0, 110))
+            {
+                if matches!(normalize_key(key).as_str(), "path" | "filepath" | "file") {
+                    showed_path = true;
+                }
+                lines.push(format!("• {key_label}: {val}"));
+                shown += 1;
+            }
         }
     }
-    let omitted = args.len().saturating_sub(shown);
+
+    if !is_mcp && !showed_path && lines.len() < 5 {
+        let locations = dm_location_paths(tool);
+        if !locations.is_empty()
+            && let Some(loc_val) = join_bounded_parts(&locations, locations.len(), 110)
+        {
+            lines.push(format!("• Location: {loc_val}"));
+        }
+    }
+
+    let omitted = total_fields.saturating_sub(shown);
     if omitted > 0 {
         let label = if lines.is_empty() {
             format!(
@@ -578,6 +958,21 @@ fn dm_summary_lines(tool: &Value) -> Option<String> {
         lines.push(label);
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn truncate_section_text(text: String, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        text
+    } else if max_chars == 1 {
+        "…".into()
+    } else {
+        let mut cut: String = text.chars().take(max_chars - 1).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 fn is_direct_message_channel(channel: &str) -> bool {
@@ -842,13 +1237,7 @@ fn pending_blocks(
     } else {
         format!("Approval needed: {}", summary(tool))
     };
-    let header: String = if raw_header.chars().count() > 2800 {
-        let mut cut: String = raw_header.chars().take(2799).collect();
-        cut.push('…');
-        cut
-    } else {
-        raw_header
-    };
+    let header = truncate_section_text(raw_header, 2800);
     let mut blocks = vec![
         json!({
             "type": "section",
@@ -906,8 +1295,17 @@ fn has_remembered_options(options: &Value) -> bool {
     })
 }
 
+fn format_closed_card_text(raw_head: String, outcome: &str) -> String {
+    let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
+    format!(
+        "{}\n{outcome}",
+        truncate_section_text(raw_head, head_budget)
+    )
+}
+
 fn closed_card(
     id: &str,
+    channel: &str,
     status: &str,
     tool: &Value,
     selected_kind: Option<&str>,
@@ -922,7 +1320,14 @@ fn closed_card(
         ("expired", _) => "Expired without approval. Ask the agent to try again when ready.",
         _ => "Cancelled. No permission granted.",
     };
-    let text = format!("{}\n{outcome}", summary(tool));
+    let raw_head = if is_direct_message_channel(channel)
+        && let Some(preview) = dm_summary_lines(tool)
+    {
+        format!("{}\n{preview}", summary(tool))
+    } else {
+        summary(tool)
+    };
+    let text = format_closed_card_text(raw_head, outcome);
     (
         text.clone(),
         vec![
@@ -956,7 +1361,8 @@ pub async fn refresh_messages(home: &Path, c: &Config, slack: &Slack) -> Result<
                 .find(|option| option["optionId"] == id)?["kind"]
                 .as_str()
         });
-        let (text, blocks) = closed_card(&id, &status, &request["toolCall"], selected_kind);
+        let (text, blocks) =
+            closed_card(&id, &channel, &status, &request["toolCall"], selected_kind);
         if slack
             .call(
                 "chat.update",
@@ -1182,26 +1588,35 @@ mod tests {
     use super::*;
     #[test]
     fn closed_cards_retain_context_and_private_details_without_decision_buttons() {
-        let tool = json!({"title":"Run repository checks","kind":"execute","rawInput":{"command":"PRIVATE COMMAND"}});
+        let tool = json!({"title":"Run repository checks","kind":"execute","rawInput":{"command":"PRIVATE COMMAND","cwd":"/repo/app"}});
         for status in ["approved", "denied", "expired", "cancelled"] {
-            let (text, blocks) = closed_card("request-1", status, &tool, None);
+            let (text, blocks) = closed_card("request-1", "C12345", status, &tool, None);
             assert!(text.contains("Run repository checks"));
             assert!(!text.contains("PRIVATE COMMAND"));
+            assert!(!text.contains("/repo/app"));
             assert!(json!(blocks).to_string().contains("permission_details"));
             assert!(!json!(blocks).to_string().contains("acp_permission"));
+
+            let (dm_text, dm_blocks) = closed_card("request-1", "D12345", status, &tool, None);
+            assert!(dm_text.contains("Run repository checks"));
+            assert!(dm_text.contains("Cwd: /repo/app"));
+            assert!(dm_text.contains("+1 more field"));
+            assert!(!dm_text.contains("PRIVATE COMMAND"));
+            assert!(json!(dm_blocks).to_string().contains("permission_details"));
+            assert!(!json!(dm_blocks).to_string().contains("acp_permission"));
         }
         assert!(
-            closed_card("id", "approved", &tool, None)
+            closed_card("id", "C12345", "approved", &tool, None)
                 .0
                 .contains("Approved once")
         );
         assert!(
-            closed_card("id", "approved", &tool, Some("allow_always"))
+            closed_card("id", "C12345", "approved", &tool, Some("allow_always"))
                 .0
                 .contains("Always allow selected")
         );
         assert!(
-            closed_card("id", "expired", &tool, None)
+            closed_card("id", "C12345", "expired", &tool, None)
                 .0
                 .contains("try again")
         );
@@ -1266,6 +1681,7 @@ mod tests {
         assert!(!text.contains("\\n"));
         let (_, approved) = closed_card(
             "request",
+            "C12345",
             "approved",
             &permission["request"]["toolCall"],
             Some("allow_once"),
@@ -1359,9 +1775,36 @@ mod tests {
         assert!(dm_text.contains("Account: krabach"));
         assert!(dm_text.contains("To: alice@example.com"));
         assert!(dm_text.contains("Subject: Holiday dinner plans"));
-        assert!(dm_text.contains("+2 more fields"));
+        assert!(dm_text.contains("Url: https://secret.example.com"));
+        assert!(dm_text.contains("+1 more field"));
         assert!(!dm_text.contains("DO_NOT_LEAK_TOKEN"));
-        assert!(!dm_text.contains("secret.example.com"));
+        assert!(!dm_text.contains("user:pass"));
+        assert!(!dm_text.contains("token=123"));
+
+        // Closed DM card retains the redacted summary alongside the outcome, while closed channel card omits it.
+        let (closed_dm, closed_dm_blocks) =
+            closed_card("id", "D0999", "approved", &tool, Some("allow_once"));
+        assert!(closed_dm.contains("Gmail send message (google-workspace)"));
+        assert!(closed_dm.contains("To: alice@example.com"));
+        assert!(closed_dm.contains("Url: https://secret.example.com"));
+        assert!(closed_dm.contains("Approved once."));
+        assert!(!closed_dm.contains("DO_NOT_LEAK_TOKEN"));
+        assert!(!closed_dm.contains("user:pass"));
+        assert!(
+            closed_dm_blocks[0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 2800
+        );
+
+        let (closed_chan, _) = closed_card("id", "C0999", "approved", &tool, Some("allow_once"));
+        assert!(closed_chan.contains("Gmail send message (google-workspace)"));
+        assert!(closed_chan.contains("Approved once."));
+        assert!(!closed_chan.contains("alice@example.com"));
+        assert!(!closed_chan.contains("secret.example.com"));
+
         // Modal retains raw exact tool title so exact tool identity is never lost.
         let modal_text = details_view(
             &json!({"status": "pending", "request": {"toolCall": tool, "options": opts}}),
@@ -1369,15 +1812,247 @@ mod tests {
         .to_string();
         assert!(modal_text.contains("google-workspace / gmail_send_message"));
 
-        // Non-MCP rawInput (e.g. workspace_write with path/content) stays out of DM cards too.
+        // Non-MCP tools in 1:1 DMs show safe target metadata (path/url/etc.) while omitting file body content.
         let ws_tool = json!({
             "toolCallId": "ws-1",
             "title": "Write file",
-            "rawInput": {"path": "/home/user/secret.txt", "content": "Explicitly approved"}
+            "rawInput": {"path": "/home/user/notes.md", "content": "Explicitly approved"}
         });
         let ws_dm = json!(pending_blocks("id", "D0999", &ws_tool, &opts, 300_000)).to_string();
+        assert!(ws_dm.contains("Path: /home/user/notes.md"));
+        assert!(ws_dm.contains("+1 more field"));
         assert!(!ws_dm.contains("Explicitly approved"));
-        assert!(!ws_dm.contains("/home/user/secret.txt"));
+        let ws_chan = json!(pending_blocks("id", "C0999", &ws_tool, &opts, 300_000)).to_string();
+        assert!(!ws_chan.contains("/home/user/notes.md"));
+        assert!(!ws_chan.contains("Explicitly approved"));
+
+        // Non-MCP tool with locations fallback (no path in rawInput) surfaces Location in 1:1 DM only.
+        let loc_tool = json!({
+            "toolCallId": "loc-1",
+            "title": "Edit file",
+            "locations": [{"path": "/repo/src/lib.rs"}],
+            "rawInput": {"old_string": "SECRET_OLD", "new_string": "SECRET_NEW"}
+        });
+        let loc_dm = json!(pending_blocks("id", "D0999", &loc_tool, &opts, 300_000)).to_string();
+        assert!(loc_dm.contains("Location: /repo/src/lib.rs"));
+        assert!(loc_dm.contains("+2 more fields"));
+        assert!(!loc_dm.contains("SECRET_OLD"));
+        assert!(!loc_dm.contains("SECRET_NEW"));
+        let loc_chan = json!(pending_blocks("id", "C0999", &loc_tool, &opts, 300_000)).to_string();
+        assert!(!loc_chan.contains("/repo/src/lib.rs"));
+
+        // Nested MCP objects and arrays of objects are formatted concisely with secrets redacted and URLs sanitized.
+        let nested_tool = json!({
+            "toolCallId": "mcp-nested",
+            "title": "calendar / create_event",
+            "rawInput": {
+                "server": "calendar",
+                "tool": "create_event",
+                "arguments": {
+                    "event": {
+                        "summary": "Dentist",
+                        "start": "2026-12-24T10:00",
+                        "url": "https://user:pass@cal.example.com:8443/events/42?token=leak#frag",
+                        "api_key": "NESTED_SECRET"
+                    },
+                    "attendees": [
+                        {"email": "bob@example.com", "secret": "ATTENDEE_SECRET"}
+                    ],
+                    "secret_only": {"token": "NEVER_SHOW"},
+                    "webhook_url": "https://hooks.slack.com/services/T1/B1/SECRET_WEBHOOK",
+                    "bad_url": "https://evil.com\\@good.com/p"
+                }
+            }
+        });
+        let nested_dm =
+            json!(pending_blocks("id", "D0999", &nested_tool, &opts, 300_000)).to_string();
+        assert!(nested_dm.contains("summary=Dentist"));
+        assert!(nested_dm.contains("start=2026-12-24T10:00"));
+        assert!(nested_dm.contains("https://cal.example.com:8443/events/42"));
+        assert!(nested_dm.contains("email=bob@example.com"));
+        assert!(nested_dm.contains("+3 more fields"));
+        for secret in [
+            "NESTED_SECRET",
+            "ATTENDEE_SECRET",
+            "NEVER_SHOW",
+            "SECRET_WEBHOOK",
+            "user:pass",
+            "token=leak",
+            "#frag",
+            "evil.com",
+        ] {
+            assert!(!nested_dm.contains(secret), "unexpected leak: {secret}");
+        }
+
+        // Non-MCP tools use a strict allowlist: command args, scripts, env vars, and file/patch bodies stay in the modal.
+        let exec_tool = json!({
+            "toolCallId": "exec-1",
+            "title": "Run shell command",
+            "rawInput": {
+                "cwd": "/repo/app",
+                "command_line": "curl -H 'Authorization: Bearer SECRET_CMD'",
+                "args": ["-H", "Authorization: Bearer SECRET_ARG"],
+                "env_vars": {"API_TOKEN": "SECRET_ENV"},
+                "script": "echo SECRET_SCRIPT",
+                "file_text": "SECRET_FILE_TEXT",
+                "old_str": "SECRET_OLD_STR",
+                "new_str": "SECRET_NEW_STR",
+                "code": "SECRET_CODE",
+                "input": "SECRET_INPUT",
+                "repo": "https://user:pass@github.com/org/repo.git?token=REPO_SECRET"
+            }
+        });
+        let exec_dm = json!(pending_blocks("id", "D0999", &exec_tool, &opts, 300_000)).to_string();
+        assert!(exec_dm.contains("Cwd: /repo/app"));
+        assert!(exec_dm.contains("Repo: https://github.com/org/repo.git"));
+        assert!(exec_dm.contains("+9 more fields"));
+        for secret in [
+            "SECRET_CMD",
+            "SECRET_ARG",
+            "SECRET_ENV",
+            "SECRET_SCRIPT",
+            "SECRET_FILE_TEXT",
+            "SECRET_OLD_STR",
+            "SECRET_NEW_STR",
+            "SECRET_CODE",
+            "SECRET_INPUT",
+            "REPO_SECRET",
+            "user:pass",
+        ] {
+            assert!(
+                !exec_dm.contains(secret),
+                "unexpected non-MCP leak: {secret}"
+            );
+        }
+
+        // URL parser edge cases, array host-truncation safety, locations URL redaction, and sensitive key boundaries.
+        let edge_tool = json!({
+            "toolCallId": "mcp-edge",
+            "title": "net / fetch_item",
+            "rawInput": {
+                "server": "net",
+                "tool": "fetch_item",
+                "arguments": {
+                    "author": "alice",
+                    "assigned_to": "bob",
+                    "url1": "https://user:pa#ss@host.example.com/a?t=1",
+                    "urlToFetch": "https://api.example.com/items/7;jsessionid=SESS_SECRET?q=1",
+                    "urls": [
+                        "https://one.example.com/a/very/long/path/segment/here",
+                        "https://two.example.com/b/very/long/path/segment/here",
+                        "https://accounts.google.com.evil.io/login"
+                    ],
+                    "dsn": "postgres://dbuser:dbpass@db.example.com/prod",
+                    "long_url": format!("https://{}.example.com/path", "a".repeat(120)),
+                    "discord_v10": "https://canary.discord.com/api/v10/webhooks/1/DISCORD_SECRET",
+                    "private_key_pem": "PEM_SECRET",
+                    "apiKeyValue": "APIKEY_VAL_SECRET",
+                    "access_key_id": "ACCESS_KEY_SECRET",
+                    "ssh_key_data": "SSH_KEY_SECRET",
+                    "signing_key_pem": "SIGNING_KEY_SECRET",
+                    "encryption_key": "ENC_SECRET",
+                    "client_key": "CLIENT_SECRET",
+                    "keys": ["K1"],
+                    "pin": "1234",
+                    "signature": "SIG_SECRET"
+                }
+            }
+        });
+        let edge_dm = json!(pending_blocks("id", "D0999", &edge_tool, &opts, 300_000)).to_string();
+        assert!(edge_dm.contains("Author: alice"));
+        assert!(edge_dm.contains("Assigned to: bob"));
+        assert!(edge_dm.contains("UrlToFetch: https://api.example.com/items/7"));
+        // Array of URLs must never truncate a later host into a misleading prefix.
+        assert!(!edge_dm.contains("accounts.google.com\u{2026}"));
+        for secret in [
+            "user:pa",
+            "SESS_SECRET",
+            "dbuser",
+            "dbpass",
+            "DISCORD_SECRET",
+            "PEM_SECRET",
+            "APIKEY_VAL_SECRET",
+            "ACCESS_KEY_SECRET",
+            "SSH_KEY_SECRET",
+            "SIGNING_KEY_SECRET",
+            "ENC_SECRET",
+            "CLIENT_SECRET",
+            "K1",
+            "1234",
+            "SIG_SECRET",
+            "aaaaaaa",
+        ] {
+            assert!(!edge_dm.contains(secret), "unexpected edge leak: {secret}");
+        }
+        // Origin exactly max_chars long with a path must not lose its last host char.
+        let exact_origin = format!("https://{}.com", "a".repeat(98));
+        assert_eq!(exact_origin.chars().count(), 110);
+        assert_eq!(
+            sanitize_url_host_and_path(&exact_origin, 110).as_deref(),
+            Some(exact_origin.as_str())
+        );
+        assert_eq!(
+            sanitize_url_host_and_path(&format!("{exact_origin}/secret"), 110),
+            None
+        );
+
+        // Non-MCP locations[].path containing a URL with credentials/query is sanitized.
+        let loc_url_tool = json!({
+            "toolCallId": "loc-url",
+            "title": "Read resource",
+            "locations": [{"path": "https://user:LOCPASS@host.example/x?token=LOCTOKEN"}]
+        });
+        let loc_url_dm =
+            json!(pending_blocks("id", "D0999", &loc_url_tool, &opts, 300_000)).to_string();
+        assert!(loc_url_dm.contains("Location: https://host.example/x"));
+        assert!(!loc_url_dm.contains("LOCPASS"));
+        assert!(!loc_url_dm.contains("LOCTOKEN"));
+
+        // truncate_section_text and closed_card truncation preserve exact 2800-char cap and outcome suffix.
+        assert_eq!(
+            truncate_section_text("a".repeat(3000), 2800)
+                .chars()
+                .count(),
+            2800
+        );
+        assert!(truncate_section_text("a".repeat(3000), 2800).ends_with('…'));
+        let oversized_tool = json!({
+            "toolCallId": "mcp-long",
+            "title": "x".repeat(1600),
+            "rawInput": {
+                "server": "srv",
+                "tool": "act_now",
+                "arguments": {
+                    "account": "a".repeat(110),
+                    "to": "b".repeat(110),
+                    "subject": "c".repeat(110),
+                    "title": "d".repeat(110),
+                    "summary": "e".repeat(110)
+                }
+            }
+        });
+        let (closed_long, closed_long_blocks) = closed_card(
+            "id",
+            "D0999",
+            "approved",
+            &oversized_tool,
+            Some("allow_once"),
+        );
+        assert!(closed_long.chars().count() <= 2800);
+        assert!(closed_long.ends_with("Approved once. Permission sent to the agent."));
+        assert!(
+            closed_long_blocks[0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 2800
+        );
+        // Directly verify the production closed-card helper truncates oversized heads while preserving the outcome.
+        let outcome = "Approved once. Permission sent to the agent.";
+        let forced = format_closed_card_text("z".repeat(3200), outcome);
+        assert_eq!(forced.chars().count(), 2800);
+        assert!(forced.ends_with(&format!("…\n{outcome}")));
 
         // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
         let hostile_tool = json!({
@@ -1400,6 +2075,7 @@ mod tests {
         assert!(chan_text.contains("Gmail send message (google-workspace)"));
         assert!(!chan_text.contains("alice@example.com"));
         assert!(!chan_text.contains("Holiday dinner plans"));
+        assert!(!chan_text.contains("secret.example.com"));
         assert!(!chan_text.contains("DO_NOT_LEAK_TOKEN"));
     }
     #[test]
