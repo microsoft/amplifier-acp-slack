@@ -1295,6 +1295,14 @@ fn has_remembered_options(options: &Value) -> bool {
     })
 }
 
+fn format_closed_card_text(raw_head: String, outcome: &str) -> String {
+    let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
+    format!(
+        "{}\n{outcome}",
+        truncate_section_text(raw_head, head_budget)
+    )
+}
+
 fn closed_card(
     id: &str,
     channel: &str,
@@ -1312,7 +1320,6 @@ fn closed_card(
         ("expired", _) => "Expired without approval. Ask the agent to try again when ready.",
         _ => "Cancelled. No permission granted.",
     };
-    let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
     let raw_head = if is_direct_message_channel(channel)
         && let Some(preview) = dm_summary_lines(tool)
     {
@@ -1320,10 +1327,7 @@ fn closed_card(
     } else {
         summary(tool)
     };
-    let text = format!(
-        "{}\n{outcome}",
-        truncate_section_text(raw_head, head_budget)
-    );
+    let text = format_closed_card_text(raw_head, outcome);
     (
         text.clone(),
         vec![
@@ -2044,15 +2048,11 @@ mod tests {
                 .count()
                 <= 2800
         );
-        // Directly verify the head_budget truncation preserves the full outcome suffix.
+        // Directly verify the production closed-card helper truncates oversized heads while preserving the outcome.
         let outcome = "Approved once. Permission sent to the agent.";
-        let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
-        let forced = format!(
-            "{}\n{outcome}",
-            truncate_section_text("z".repeat(3200), head_budget)
-        );
+        let forced = format_closed_card_text("z".repeat(3200), outcome);
         assert_eq!(forced.chars().count(), 2800);
-        assert!(forced.ends_with(outcome));
+        assert!(forced.ends_with(&format!("…\n{outcome}")));
 
         // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
         let hostile_tool = json!({
