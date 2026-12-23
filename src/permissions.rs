@@ -310,8 +310,9 @@ pub async fn details(home: &Path, c: &Config, slack: &Slack, payload: &Value) ->
 // approval authority. In shared channels, raw arguments, locations and scope
 // stay in the requester-only private modal, never in the room message. In 1:1
 // private DMs (channel IDs starting with 'D'), where the approver is the sole
-// human participant, a bounded, secret-redacted plain-text summary of MCP tool
-// arguments is shown inline alongside the full "View request" modal.
+// human participant, a bounded, secret-redacted plain-text summary of tool
+// arguments is shown inline (and retained on closed cards) alongside the full
+// "View request" modal.
 fn is_hidden_format_char(ch: char) -> bool {
     matches!(
         ch,
@@ -424,13 +425,19 @@ fn summary(tool: &Value) -> String {
     }
 }
 
-fn is_sensitive_or_omitted_key(key: &str) -> bool {
-    let normalized: String = key
-        .chars()
+fn normalize_key(key: &str) -> String {
+    key.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if matches!(normalized.as_str(), "command" | "env" | "key") {
+        .collect()
+}
+
+fn is_sensitive_or_omitted_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    if matches!(
+        normalized.as_str(),
+        "command" | "cmd" | "env" | "environment" | "key"
+    ) {
         return true;
     }
     [
@@ -454,115 +461,340 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "otp",
         "jwt",
         "header",
-        "url",
-        "uri",
+        "webhook",
+        "presigned",
+        "signed",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
 }
 
-fn format_inline_value(v: &Value) -> Option<String> {
+fn is_url_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    matches!(normalized.as_str(), "url" | "uri" | "urls" | "uris")
+        || normalized.ends_with("url")
+        || normalized.ends_with("uri")
+        || normalized.ends_with("urls")
+        || normalized.ends_with("uris")
+}
+
+fn is_non_mcp_body_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    matches!(
+        normalized.as_str(),
+        "content"
+            | "contents"
+            | "newstring"
+            | "oldstring"
+            | "newtext"
+            | "oldtext"
+            | "diff"
+            | "patch"
+            | "stdin"
+            | "body"
+            | "text"
+            | "data"
+            | "bytes"
+            | "payload"
+            | "filecontent"
+            | "filecontents"
+    )
+}
+
+fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
+    let filtered: String = raw
+        .chars()
+        .filter(|ch| !is_hidden_format_char(*ch))
+        .collect();
+    let trimmed = filtered.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return None;
+    }
+    let without_qf = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match without_qf.find('/') {
+        Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
+        None => (without_qf, ""),
+    };
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return None;
+    }
+    if host_port.starts_with('[') && !host_port.contains(']') {
+        return None;
+    }
+    let formatted = if path.is_empty() || path == "/" {
+        format!("{scheme}://{host_port}")
+    } else {
+        format!("{scheme}://{host_port}{path}")
+    };
+    let clean = sanitize_inline(&formatted, max_chars);
+    (!clean.is_empty()).then_some(clean)
+}
+
+const MCP_PRIORITY_KEYS: &[&str] = &[
+    "account",
+    "to",
+    "recipients",
+    "cc",
+    "bcc",
+    "subject",
+    "title",
+    "summary",
+    "url",
+    "uri",
+    "response",
+    "status",
+    "action",
+    "query",
+    "calendar_id",
+    "event_id",
+    "start",
+    "end",
+    "label_ids",
+    "add_labels",
+    "remove_labels",
+    "message",
+    "body",
+    "text",
+];
+
+const NON_MCP_PRIORITY_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "file",
+    "target",
+    "destination",
+    "source",
+    "cwd",
+    "workdir",
+    "working_directory",
+    "directory",
+    "url",
+    "uri",
+    "query",
+    "pattern",
+    "glob",
+    "action",
+    "operation",
+    "method",
+    "mode",
+    "name",
+    "repo",
+    "owner",
+    "branch",
+    "title",
+    "summary",
+    "description",
+];
+
+fn ordered_summary_keys<'a>(map: &'a serde_json::Map<String, Value>, mcp: bool) -> Vec<&'a str> {
+    let priority = if mcp {
+        MCP_PRIORITY_KEYS
+    } else {
+        NON_MCP_PRIORITY_KEYS
+    };
+    let allowed = |k: &str| !is_sensitive_or_omitted_key(k) && (mcp || !is_non_mcp_body_key(k));
+    let mut ordered: Vec<&str> = Vec::new();
+    for key in priority {
+        if let Some((actual, _)) = map.get_key_value(*key)
+            && allowed(actual)
+        {
+            ordered.push(actual.as_str());
+        }
+    }
+    let mut rest: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ordered.contains(k) && allowed(k))
+        .collect();
+    rest.sort_unstable();
+    ordered.extend(rest);
+    ordered
+}
+
+fn format_nested_object(
+    obj: &serde_json::Map<String, Value>,
+    mcp: bool,
+    depth: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if obj.is_empty() || depth > 2 {
+        return None;
+    }
+    let ordered = ordered_summary_keys(obj, mcp);
+    let mut parts = Vec::new();
+    let mut shown = 0usize;
+    for key in ordered {
+        if parts.len() >= 3 {
+            break;
+        }
+        let key_label = sanitize_inline(key, 24);
+        if key_label.is_empty() {
+            continue;
+        }
+        let val = obj
+            .get(key)
+            .and_then(|v| format_inline_value_for_key(key, v, mcp, depth, 44));
+        if let Some(val) = val {
+            parts.push(format!("{key_label}={val}"));
+            shown += 1;
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let omitted = obj.len().saturating_sub(shown);
+    let joined = if omitted > 0 {
+        format!("{} (+{omitted} more)", parts.join(", "))
+    } else {
+        parts.join(", ")
+    };
+    let clean = sanitize_inline(&joined, max_chars);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn format_inline_value_for_key(
+    key: &str,
+    v: &Value,
+    mcp: bool,
+    depth: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let url_key = is_url_key(key);
     match v {
         Value::String(s) => {
-            let clean = sanitize_inline(s, 110);
-            (!clean.is_empty()).then_some(clean)
+            if url_key {
+                sanitize_url_host_and_path(s, max_chars)
+            } else {
+                let clean = sanitize_inline(s, max_chars);
+                (!clean.is_empty()).then_some(clean)
+            }
         }
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) if !url_key => Some(b.to_string()),
+        Value::Number(n) if !url_key => Some(n.to_string()),
         Value::Array(items) if !items.is_empty() => {
+            let item_limit = max_chars.min(48);
             let parts: Vec<String> = items
                 .iter()
                 .take(3)
                 .filter_map(|item| match item {
                     Value::String(s) => {
-                        let clean = sanitize_inline(s, 40);
-                        (!clean.is_empty()).then_some(clean)
+                        if url_key {
+                            sanitize_url_host_and_path(s, item_limit)
+                        } else {
+                            let clean = sanitize_inline(s, item_limit.min(40));
+                            (!clean.is_empty()).then_some(clean)
+                        }
                     }
-                    Value::Number(n) => Some(n.to_string()),
-                    Value::Bool(b) => Some(b.to_string()),
+                    Value::Number(n) if !url_key => Some(n.to_string()),
+                    Value::Bool(b) if !url_key => Some(b.to_string()),
+                    Value::Object(obj) if !url_key && depth < 2 => {
+                        format_nested_object(obj, mcp, depth + 1, item_limit)
+                    }
                     _ => None,
                 })
                 .collect();
             let hidden = items.len().saturating_sub(parts.len());
             if parts.is_empty() {
-                Some(format!("{} item(s)", items.len()))
+                (!url_key).then(|| format!("{} item(s)", items.len()))
             } else if hidden > 0 {
-                Some(format!("{} (+{} more)", parts.join(", "), hidden))
+                Some(sanitize_inline(
+                    &format!("{} (+{hidden} more)", parts.join(", ")),
+                    max_chars,
+                ))
             } else {
-                Some(parts.join(", "))
+                Some(sanitize_inline(&parts.join(", "), max_chars))
             }
+        }
+        Value::Object(obj) if !url_key && depth < 2 => {
+            format_nested_object(obj, mcp, depth + 1, max_chars)
         }
         _ => None,
     }
 }
 
+fn dm_location_paths(tool: &Value) -> Vec<String> {
+    tool.get("locations")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("path").and_then(Value::as_str))
+                .map(|p| sanitize_inline(p, 110))
+                .filter(|p| !p.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn dm_summary_lines(tool: &Value) -> Option<String> {
-    let raw = tool.get("rawInput")?.as_object()?;
-    // Only summarize explicit MCP tool-call argument bags (server + tool + arguments),
-    // keeping workspace file paths/content and arbitrary command arguments strictly in the modal.
-    if !(raw.get("server").and_then(Value::as_str).is_some()
-        && raw.get("tool").and_then(Value::as_str).is_some())
-    {
-        return None;
-    }
-    let args = raw.get("arguments")?.as_object()?;
-    if args.is_empty() {
-        return None;
-    }
-    const PRIORITY_KEYS: &[&str] = &[
-        "account",
-        "to",
-        "recipients",
-        "cc",
-        "bcc",
-        "subject",
-        "title",
-        "summary",
-        "response",
-        "status",
-        "action",
-        "query",
-        "calendar_id",
-        "event_id",
-        "start",
-        "end",
-        "label_ids",
-        "add_labels",
-        "remove_labels",
-        "message",
-        "body",
-        "text",
-    ];
-    let mut ordered: Vec<&str> = Vec::new();
-    for key in PRIORITY_KEYS {
-        if args.contains_key(*key) && !is_sensitive_or_omitted_key(key) {
-            ordered.push(*key);
-        }
-    }
-    let mut rest: Vec<&str> = args
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !ordered.contains(k) && !is_sensitive_or_omitted_key(k))
-        .collect();
-    rest.sort_unstable();
-    ordered.extend(rest);
+    let raw_obj = tool.get("rawInput").and_then(Value::as_object);
+    let is_mcp = raw_obj.is_some_and(|raw| {
+        raw.get("server").and_then(Value::as_str).is_some()
+            && raw.get("tool").and_then(Value::as_str).is_some()
+    });
+    let args = if is_mcp {
+        raw_obj.and_then(|raw| raw.get("arguments")?.as_object())
+    } else {
+        raw_obj
+    };
 
     let mut lines = Vec::new();
     let mut shown = 0usize;
-    for key in ordered {
-        if lines.len() >= 5 {
-            break;
-        }
-        let key_label = sanitize_inline(&humanize_slug(key), 40);
-        if key_label.is_empty() {
-            continue;
-        }
-        if let Some(val) = args.get(key).and_then(format_inline_value) {
-            lines.push(format!("• {key_label}: {val}"));
-            shown += 1;
+    let mut total_fields = 0usize;
+    let mut showed_path = false;
+
+    if let Some(args) = args {
+        total_fields = args.len();
+        for key in ordered_summary_keys(args, is_mcp) {
+            if lines.len() >= 5 {
+                break;
+            }
+            let key_label = sanitize_inline(&humanize_slug(key), 40);
+            if key_label.is_empty() {
+                continue;
+            }
+            if let Some(val) = args
+                .get(key)
+                .and_then(|v| format_inline_value_for_key(key, v, is_mcp, 0, 110))
+            {
+                if matches!(normalize_key(key).as_str(), "path" | "filepath" | "file") {
+                    showed_path = true;
+                }
+                lines.push(format!("• {key_label}: {val}"));
+                shown += 1;
+            }
         }
     }
-    let omitted = args.len().saturating_sub(shown);
+
+    if !is_mcp && !showed_path && lines.len() < 5 {
+        let locations = dm_location_paths(tool);
+        if !locations.is_empty() {
+            let preview: Vec<&str> = locations.iter().take(3).map(String::as_str).collect();
+            let hidden = locations.len().saturating_sub(preview.len());
+            let loc_val = if hidden > 0 {
+                format!("{} (+{hidden} more)", preview.join(", "))
+            } else {
+                preview.join(", ")
+            };
+            lines.push(format!("• Location: {}", sanitize_inline(&loc_val, 110)));
+        }
+    }
+
+    let omitted = total_fields.saturating_sub(shown);
     if omitted > 0 {
         let label = if lines.is_empty() {
             format!(
@@ -578,6 +810,21 @@ fn dm_summary_lines(tool: &Value) -> Option<String> {
         lines.push(label);
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn truncate_section_text(text: String, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        text
+    } else if max_chars == 1 {
+        "…".into()
+    } else {
+        let mut cut: String = text.chars().take(max_chars - 1).collect();
+        cut.push('…');
+        cut
+    }
 }
 
 fn is_direct_message_channel(channel: &str) -> bool {
@@ -842,13 +1089,7 @@ fn pending_blocks(
     } else {
         format!("Approval needed: {}", summary(tool))
     };
-    let header: String = if raw_header.chars().count() > 2800 {
-        let mut cut: String = raw_header.chars().take(2799).collect();
-        cut.push('…');
-        cut
-    } else {
-        raw_header
-    };
+    let header = truncate_section_text(raw_header, 2800);
     let mut blocks = vec![
         json!({
             "type": "section",
@@ -908,6 +1149,7 @@ fn has_remembered_options(options: &Value) -> bool {
 
 fn closed_card(
     id: &str,
+    channel: &str,
     status: &str,
     tool: &Value,
     selected_kind: Option<&str>,
@@ -922,7 +1164,18 @@ fn closed_card(
         ("expired", _) => "Expired without approval. Ask the agent to try again when ready.",
         _ => "Cancelled. No permission granted.",
     };
-    let text = format!("{}\n{outcome}", summary(tool));
+    let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
+    let raw_head = if is_direct_message_channel(channel)
+        && let Some(preview) = dm_summary_lines(tool)
+    {
+        format!("{}\n{preview}", summary(tool))
+    } else {
+        summary(tool)
+    };
+    let text = format!(
+        "{}\n{outcome}",
+        truncate_section_text(raw_head, head_budget)
+    );
     (
         text.clone(),
         vec![
@@ -956,7 +1209,8 @@ pub async fn refresh_messages(home: &Path, c: &Config, slack: &Slack) -> Result<
                 .find(|option| option["optionId"] == id)?["kind"]
                 .as_str()
         });
-        let (text, blocks) = closed_card(&id, &status, &request["toolCall"], selected_kind);
+        let (text, blocks) =
+            closed_card(&id, &channel, &status, &request["toolCall"], selected_kind);
         if slack
             .call(
                 "chat.update",
@@ -1182,26 +1436,35 @@ mod tests {
     use super::*;
     #[test]
     fn closed_cards_retain_context_and_private_details_without_decision_buttons() {
-        let tool = json!({"title":"Run repository checks","kind":"execute","rawInput":{"command":"PRIVATE COMMAND"}});
+        let tool = json!({"title":"Run repository checks","kind":"execute","rawInput":{"command":"PRIVATE COMMAND","cwd":"/repo/app"}});
         for status in ["approved", "denied", "expired", "cancelled"] {
-            let (text, blocks) = closed_card("request-1", status, &tool, None);
+            let (text, blocks) = closed_card("request-1", "C12345", status, &tool, None);
             assert!(text.contains("Run repository checks"));
             assert!(!text.contains("PRIVATE COMMAND"));
+            assert!(!text.contains("/repo/app"));
             assert!(json!(blocks).to_string().contains("permission_details"));
             assert!(!json!(blocks).to_string().contains("acp_permission"));
+
+            let (dm_text, dm_blocks) = closed_card("request-1", "D12345", status, &tool, None);
+            assert!(dm_text.contains("Run repository checks"));
+            assert!(dm_text.contains("Cwd: /repo/app"));
+            assert!(dm_text.contains("+1 more field"));
+            assert!(!dm_text.contains("PRIVATE COMMAND"));
+            assert!(json!(dm_blocks).to_string().contains("permission_details"));
+            assert!(!json!(dm_blocks).to_string().contains("acp_permission"));
         }
         assert!(
-            closed_card("id", "approved", &tool, None)
+            closed_card("id", "C12345", "approved", &tool, None)
                 .0
                 .contains("Approved once")
         );
         assert!(
-            closed_card("id", "approved", &tool, Some("allow_always"))
+            closed_card("id", "C12345", "approved", &tool, Some("allow_always"))
                 .0
                 .contains("Always allow selected")
         );
         assert!(
-            closed_card("id", "expired", &tool, None)
+            closed_card("id", "C12345", "expired", &tool, None)
                 .0
                 .contains("try again")
         );
@@ -1266,6 +1529,7 @@ mod tests {
         assert!(!text.contains("\\n"));
         let (_, approved) = closed_card(
             "request",
+            "C12345",
             "approved",
             &permission["request"]["toolCall"],
             Some("allow_once"),
@@ -1359,9 +1623,36 @@ mod tests {
         assert!(dm_text.contains("Account: krabach"));
         assert!(dm_text.contains("To: alice@example.com"));
         assert!(dm_text.contains("Subject: Holiday dinner plans"));
-        assert!(dm_text.contains("+2 more fields"));
+        assert!(dm_text.contains("Url: https://secret.example.com"));
+        assert!(dm_text.contains("+1 more field"));
         assert!(!dm_text.contains("DO_NOT_LEAK_TOKEN"));
-        assert!(!dm_text.contains("secret.example.com"));
+        assert!(!dm_text.contains("user:pass"));
+        assert!(!dm_text.contains("token=123"));
+
+        // Closed DM card retains the redacted summary alongside the outcome, while closed channel card omits it.
+        let (closed_dm, closed_dm_blocks) =
+            closed_card("id", "D0999", "approved", &tool, Some("allow_once"));
+        assert!(closed_dm.contains("Gmail send message (google-workspace)"));
+        assert!(closed_dm.contains("To: alice@example.com"));
+        assert!(closed_dm.contains("Url: https://secret.example.com"));
+        assert!(closed_dm.contains("Approved once."));
+        assert!(!closed_dm.contains("DO_NOT_LEAK_TOKEN"));
+        assert!(!closed_dm.contains("user:pass"));
+        assert!(
+            closed_dm_blocks[0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 2800
+        );
+
+        let (closed_chan, _) = closed_card("id", "C0999", "approved", &tool, Some("allow_once"));
+        assert!(closed_chan.contains("Gmail send message (google-workspace)"));
+        assert!(closed_chan.contains("Approved once."));
+        assert!(!closed_chan.contains("alice@example.com"));
+        assert!(!closed_chan.contains("secret.example.com"));
+
         // Modal retains raw exact tool title so exact tool identity is never lost.
         let modal_text = details_view(
             &json!({"status": "pending", "request": {"toolCall": tool, "options": opts}}),
@@ -1369,15 +1660,77 @@ mod tests {
         .to_string();
         assert!(modal_text.contains("google-workspace / gmail_send_message"));
 
-        // Non-MCP rawInput (e.g. workspace_write with path/content) stays out of DM cards too.
+        // Non-MCP tools in 1:1 DMs show safe target metadata (path/url/etc.) while omitting file body content.
         let ws_tool = json!({
             "toolCallId": "ws-1",
             "title": "Write file",
-            "rawInput": {"path": "/home/user/secret.txt", "content": "Explicitly approved"}
+            "rawInput": {"path": "/home/user/notes.md", "content": "Explicitly approved"}
         });
         let ws_dm = json!(pending_blocks("id", "D0999", &ws_tool, &opts, 300_000)).to_string();
+        assert!(ws_dm.contains("Path: /home/user/notes.md"));
+        assert!(ws_dm.contains("+1 more field"));
         assert!(!ws_dm.contains("Explicitly approved"));
-        assert!(!ws_dm.contains("/home/user/secret.txt"));
+        let ws_chan = json!(pending_blocks("id", "C0999", &ws_tool, &opts, 300_000)).to_string();
+        assert!(!ws_chan.contains("/home/user/notes.md"));
+        assert!(!ws_chan.contains("Explicitly approved"));
+
+        // Non-MCP tool with locations fallback (no path in rawInput) surfaces Location in 1:1 DM only.
+        let loc_tool = json!({
+            "toolCallId": "loc-1",
+            "title": "Edit file",
+            "locations": [{"path": "/repo/src/lib.rs"}],
+            "rawInput": {"old_string": "SECRET_OLD", "new_string": "SECRET_NEW"}
+        });
+        let loc_dm = json!(pending_blocks("id", "D0999", &loc_tool, &opts, 300_000)).to_string();
+        assert!(loc_dm.contains("Location: /repo/src/lib.rs"));
+        assert!(loc_dm.contains("+2 more fields"));
+        assert!(!loc_dm.contains("SECRET_OLD"));
+        assert!(!loc_dm.contains("SECRET_NEW"));
+        let loc_chan = json!(pending_blocks("id", "C0999", &loc_tool, &opts, 300_000)).to_string();
+        assert!(!loc_chan.contains("/repo/src/lib.rs"));
+
+        // Nested MCP objects and arrays of objects are formatted concisely with secrets redacted and URLs sanitized.
+        let nested_tool = json!({
+            "toolCallId": "mcp-nested",
+            "title": "calendar / create_event",
+            "rawInput": {
+                "server": "calendar",
+                "tool": "create_event",
+                "arguments": {
+                    "event": {
+                        "summary": "Dentist",
+                        "start": "2026-12-24T10:00",
+                        "url": "https://user:pass@cal.example.com:8443/events/42?token=leak#frag",
+                        "api_key": "NESTED_SECRET"
+                    },
+                    "attendees": [
+                        {"email": "bob@example.com", "secret": "ATTENDEE_SECRET"}
+                    ],
+                    "secret_only": {"token": "NEVER_SHOW"},
+                    "webhook_url": "https://hooks.slack.com/services/T1/B1/SECRET_WEBHOOK",
+                    "bad_url": "https://evil.com\\@good.com/p"
+                }
+            }
+        });
+        let nested_dm =
+            json!(pending_blocks("id", "D0999", &nested_tool, &opts, 300_000)).to_string();
+        assert!(nested_dm.contains("summary=Dentist"));
+        assert!(nested_dm.contains("start=2026-12-24T10:00"));
+        assert!(nested_dm.contains("https://cal.example.com:8443/events/42"));
+        assert!(nested_dm.contains("email=bob@example.com"));
+        assert!(nested_dm.contains("+3 more fields"));
+        for secret in [
+            "NESTED_SECRET",
+            "ATTENDEE_SECRET",
+            "NEVER_SHOW",
+            "SECRET_WEBHOOK",
+            "user:pass",
+            "token=leak",
+            "#frag",
+            "evil.com",
+        ] {
+            assert!(!nested_dm.contains(secret), "unexpected leak: {secret}");
+        }
 
         // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
         let hostile_tool = json!({
@@ -1400,6 +1753,7 @@ mod tests {
         assert!(chan_text.contains("Gmail send message (google-workspace)"));
         assert!(!chan_text.contains("alice@example.com"));
         assert!(!chan_text.contains("Holiday dinner plans"));
+        assert!(!chan_text.contains("secret.example.com"));
         assert!(!chan_text.contains("DO_NOT_LEAK_TOKEN"));
     }
     #[test]

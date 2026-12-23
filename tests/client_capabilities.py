@@ -90,7 +90,8 @@ async def main():
             assert len({b['action_id'] for b in buttons})==len(buttons),'button action_ids must be unique within an actions block'
             assert 'Always choices ask the agent to remember matching requests' in json.dumps(post)
             assert 'not how long permission lasts' in json.dumps(post)
-            assert 'Explicitly approved' not in json.dumps(post) and str(workspace) not in json.dumps(post)
+            assert 'Explicitly approved' not in json.dumps(post)
+            assert str(workspace/'approved.txt') in json.dumps(post)
             assert all(len(b['text']['text'])<=30 for b in buttons)
             for override in ({'user':{'id':'UOTHER'}},{'container':{'channel_id':'Dother','message_ts':post['ts']}},{'container':{'channel_id':post['channel'],'message_ts':'wrong-message'}},{'team':{'id':'Tother'}},{'api_app_id':'Aother'}):
                 await fixture.action(post,2,**override)
@@ -115,6 +116,8 @@ async def main():
             assert count(home,"SELECT COUNT(*) FROM permissions WHERE status='approved'")==1
             closed=next(p for p in fixture.updated if p['channel']=='Dapproval')
             assert 'Create the harmless approval-check file' in json.dumps(closed),closed
+            assert str(workspace/'approved.txt') in json.dumps(closed),closed
+            assert 'Explicitly approved' not in json.dumps(closed),closed
             assert 'permission_details' in json.dumps(closed) and 'acp_permission' not in json.dumps(closed)
             assert 'Approved once' in json.dumps(closed)
             views_before=len(fixture.views)
