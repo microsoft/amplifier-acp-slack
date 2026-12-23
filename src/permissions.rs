@@ -436,8 +436,27 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
     let normalized = normalize_key(key);
     if matches!(
         normalized.as_str(),
-        "command" | "cmd" | "env" | "environment" | "key"
+        "command"
+            | "commands"
+            | "commandline"
+            | "cmd"
+            | "cmdline"
+            | "env"
+            | "envs"
+            | "envvars"
+            | "environment"
+            | "script"
+            | "key"
+            | "keys"
+            | "pin"
+            | "pincode"
     ) {
+        return true;
+    }
+    if normalized.ends_with("key") || normalized.ends_with("keys") {
+        return true;
+    }
+    if normalized.contains("auth") && !matches!(normalized.as_str(), "author" | "authors") {
         return true;
     }
     [
@@ -448,12 +467,6 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "passphrase",
         "passcode",
         "pwd",
-        "apikey",
-        "accesskey",
-        "privatekey",
-        "signingkey",
-        "sshkey",
-        "auth",
         "cookie",
         "credential",
         "bearer",
@@ -463,7 +476,10 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "header",
         "webhook",
         "presigned",
-        "signed",
+        "signedurl",
+        "signeduri",
+        "signature",
+        "encryption",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
@@ -471,34 +487,113 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
 
 fn is_url_key(key: &str) -> bool {
     let normalized = normalize_key(key);
-    matches!(normalized.as_str(), "url" | "uri" | "urls" | "uris")
-        || normalized.ends_with("url")
-        || normalized.ends_with("uri")
-        || normalized.ends_with("urls")
-        || normalized.ends_with("uris")
+    normalized.contains("url")
+        || normalized.contains("uri")
+        || matches!(
+            normalized.as_str(),
+            "link" | "links" | "href" | "endpoint" | "endpoints" | "dsn" | "origin"
+        )
 }
 
-fn is_non_mcp_body_key(key: &str) -> bool {
+fn is_non_mcp_allowed_key(key: &str) -> bool {
     let normalized = normalize_key(key);
     matches!(
         normalized.as_str(),
-        "content"
-            | "contents"
-            | "newstring"
-            | "oldstring"
-            | "newtext"
-            | "oldtext"
-            | "diff"
-            | "patch"
-            | "stdin"
-            | "body"
-            | "text"
-            | "data"
-            | "bytes"
-            | "payload"
-            | "filecontent"
-            | "filecontents"
+        "path"
+            | "filepath"
+            | "file"
+            | "target"
+            | "destination"
+            | "source"
+            | "cwd"
+            | "workdir"
+            | "workingdirectory"
+            | "directory"
+            | "dir"
+            | "url"
+            | "uri"
+            | "urls"
+            | "uris"
+            | "query"
+            | "pattern"
+            | "glob"
+            | "action"
+            | "operation"
+            | "method"
+            | "mode"
+            | "name"
+            | "repo"
+            | "repository"
+            | "owner"
+            | "branch"
+            | "title"
+            | "summary"
+            | "description"
     )
+}
+
+fn is_valid_host_port(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        return if after.is_empty() {
+            true
+        } else if let Some(port) = after.strip_prefix(':') {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+        } else {
+            false
+        };
+    }
+    let (host, opt_port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if let Some(port) = opt_port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return false;
+    }
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost") || host.contains('.')
+}
+
+fn has_secret_in_path_host(host_port: &str, path: &str) -> bool {
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .to_ascii_lowercase();
+    let path_lower = path.to_ascii_lowercase();
+    host == "hooks.slack.com"
+        || host.ends_with(".webhook.office.com")
+        || ((host == "discord.com" || host == "discordapp.com")
+            && path_lower.starts_with("/api/webhooks/"))
 }
 
 fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
@@ -521,7 +616,15 @@ fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
         return None;
     }
     let without_qf = rest.split(['?', '#']).next().unwrap_or("");
-    let (authority, path) = match without_qf.find('/') {
+    let qf_tail = &rest[without_qf.len()..];
+    // Reject malformed userinfo containing `#` or `?` before `@` (e.g. `user:1234#x@host`).
+    if qf_tail.starts_with('#') && qf_tail.contains('@') {
+        return None;
+    }
+    if !without_qf.contains('/') && without_qf.contains(':') && qf_tail.contains('@') {
+        return None;
+    }
+    let (authority, raw_path) = match without_qf.find('/') {
         Some(idx) => (&without_qf[..idx], &without_qf[idx..]),
         None => (without_qf, ""),
     };
@@ -529,16 +632,23 @@ fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
         Some((_, hp)) => hp,
         None => authority,
     };
-    if host_port.is_empty() || host_port.starts_with(':') {
+    if !is_valid_host_port(host_port) {
         return None;
     }
-    if host_port.starts_with('[') && !host_port.contains(']') {
+    // Strip path parameters such as `;jsessionid=...`.
+    let path = raw_path.split(';').next().unwrap_or("");
+    if has_secret_in_path_host(host_port, path) {
+        return None;
+    }
+    let origin = format!("{scheme}://{host_port}");
+    // Never truncate a long host into a misleading trusted-looking prefix.
+    if origin.chars().count() > max_chars {
         return None;
     }
     let formatted = if path.is_empty() || path == "/" {
-        format!("{scheme}://{host_port}")
+        origin
     } else {
-        format!("{scheme}://{host_port}{path}")
+        format!("{origin}{path}")
     };
     let clean = sanitize_inline(&formatted, max_chars);
     (!clean.is_empty()).then_some(clean)
@@ -600,13 +710,13 @@ const NON_MCP_PRIORITY_KEYS: &[&str] = &[
     "description",
 ];
 
-fn ordered_summary_keys<'a>(map: &'a serde_json::Map<String, Value>, mcp: bool) -> Vec<&'a str> {
+fn ordered_summary_keys(map: &serde_json::Map<String, Value>, mcp: bool) -> Vec<&str> {
     let priority = if mcp {
         MCP_PRIORITY_KEYS
     } else {
         NON_MCP_PRIORITY_KEYS
     };
-    let allowed = |k: &str| !is_sensitive_or_omitted_key(k) && (mcp || !is_non_mcp_body_key(k));
+    let allowed = |k: &str| !is_sensitive_or_omitted_key(k) && (mcp || is_non_mcp_allowed_key(k));
     let mut ordered: Vec<&str> = Vec::new();
     for key in priority {
         if let Some((actual, _)) = map.get_key_value(*key)
@@ -666,6 +776,17 @@ fn format_nested_object(
     (!clean.is_empty()).then_some(clean)
 }
 
+fn sanitize_inline_string_value(s: &str, url_key: bool, max_chars: usize) -> Option<String> {
+    if url_key || s.contains("://") {
+        // Any value on a URL/URI key or containing a `://` scheme must parse as
+        // a safe network URL (host+path only); otherwise omit it to the modal.
+        sanitize_url_host_and_path(s, max_chars)
+    } else {
+        let clean = sanitize_inline(s, max_chars);
+        (!clean.is_empty()).then_some(clean)
+    }
+}
+
 fn format_inline_value_for_key(
     key: &str,
     v: &Value,
@@ -675,14 +796,7 @@ fn format_inline_value_for_key(
 ) -> Option<String> {
     let url_key = is_url_key(key);
     match v {
-        Value::String(s) => {
-            if url_key {
-                sanitize_url_host_and_path(s, max_chars)
-            } else {
-                let clean = sanitize_inline(s, max_chars);
-                (!clean.is_empty()).then_some(clean)
-            }
-        }
+        Value::String(s) => sanitize_inline_string_value(s, url_key, max_chars),
         Value::Bool(b) if !url_key => Some(b.to_string()),
         Value::Number(n) if !url_key => Some(n.to_string()),
         Value::Array(items) if !items.is_empty() => {
@@ -692,12 +806,12 @@ fn format_inline_value_for_key(
                 .take(3)
                 .filter_map(|item| match item {
                     Value::String(s) => {
-                        if url_key {
-                            sanitize_url_host_and_path(s, item_limit)
+                        let limit = if url_key || s.contains("://") {
+                            item_limit
                         } else {
-                            let clean = sanitize_inline(s, item_limit.min(40));
-                            (!clean.is_empty()).then_some(clean)
-                        }
+                            item_limit.min(40)
+                        };
+                        sanitize_inline_string_value(s, url_key, limit)
                     }
                     Value::Number(n) if !url_key => Some(n.to_string()),
                     Value::Bool(b) if !url_key => Some(b.to_string()),
@@ -1731,6 +1845,116 @@ mod tests {
         ] {
             assert!(!nested_dm.contains(secret), "unexpected leak: {secret}");
         }
+
+        // Non-MCP tools use a strict allowlist: command args, scripts, env vars, and file/patch bodies stay in the modal.
+        let exec_tool = json!({
+            "toolCallId": "exec-1",
+            "title": "Run shell command",
+            "rawInput": {
+                "cwd": "/repo/app",
+                "command_line": "curl -H 'Authorization: Bearer SECRET_CMD'",
+                "args": ["-H", "Authorization: Bearer SECRET_ARG"],
+                "env_vars": {"API_TOKEN": "SECRET_ENV"},
+                "script": "echo SECRET_SCRIPT",
+                "file_text": "SECRET_FILE_TEXT",
+                "old_str": "SECRET_OLD_STR",
+                "new_str": "SECRET_NEW_STR",
+                "code": "SECRET_CODE",
+                "input": "SECRET_INPUT",
+                "repo": "https://user:pass@github.com/org/repo.git?token=REPO_SECRET"
+            }
+        });
+        let exec_dm = json!(pending_blocks("id", "D0999", &exec_tool, &opts, 300_000)).to_string();
+        assert!(exec_dm.contains("Cwd: /repo/app"));
+        assert!(exec_dm.contains("Repo: https://github.com/org/repo.git"));
+        assert!(exec_dm.contains("+9 more fields"));
+        for secret in [
+            "SECRET_CMD",
+            "SECRET_ARG",
+            "SECRET_ENV",
+            "SECRET_SCRIPT",
+            "SECRET_FILE_TEXT",
+            "SECRET_OLD_STR",
+            "SECRET_NEW_STR",
+            "SECRET_CODE",
+            "SECRET_INPUT",
+            "REPO_SECRET",
+            "user:pass",
+        ] {
+            assert!(
+                !exec_dm.contains(secret),
+                "unexpected non-MCP leak: {secret}"
+            );
+        }
+
+        // URL parser edge cases and sensitive key boundaries.
+        let edge_tool = json!({
+            "toolCallId": "mcp-edge",
+            "title": "net / fetch_item",
+            "rawInput": {
+                "server": "net",
+                "tool": "fetch_item",
+                "arguments": {
+                    "author": "alice",
+                    "assigned_to": "bob",
+                    "url1": "https://user:pa#ss@host.example.com/a?t=1",
+                    "urlToFetch": "https://api.example.com/items/7;jsessionid=SESS_SECRET?q=1",
+                    "dsn": "postgres://dbuser:dbpass@db.example.com/prod",
+                    "long_url": format!("https://{}.example.com/path", "a".repeat(120)),
+                    "encryption_key": "ENC_SECRET",
+                    "client_key": "CLIENT_SECRET",
+                    "keys": ["K1"],
+                    "pin": "1234",
+                    "signature": "SIG_SECRET"
+                }
+            }
+        });
+        let edge_dm = json!(pending_blocks("id", "D0999", &edge_tool, &opts, 300_000)).to_string();
+        assert!(edge_dm.contains("Author: alice"));
+        assert!(edge_dm.contains("Assigned to: bob"));
+        assert!(edge_dm.contains("UrlToFetch: https://api.example.com/items/7"));
+        for secret in [
+            "user:pa",
+            "SESS_SECRET",
+            "dbuser",
+            "dbpass",
+            "ENC_SECRET",
+            "CLIENT_SECRET",
+            "K1",
+            "1234",
+            "SIG_SECRET",
+            "aaaaaaa",
+        ] {
+            assert!(!edge_dm.contains(secret), "unexpected edge leak: {secret}");
+        }
+
+        // Closed DM card with oversized heading stays <= 2800 chars and retains the complete outcome suffix.
+        let oversized_tool = json!({
+            "toolCallId": "mcp-long",
+            "title": "x".repeat(2900),
+            "rawInput": {
+                "server": "srv",
+                "tool": "act_now",
+                "arguments": {"summary": "y".repeat(200)}
+            }
+        });
+        let (closed_long, closed_long_blocks) = closed_card(
+            "id",
+            "D0999",
+            "approved",
+            &oversized_tool,
+            Some("allow_once"),
+        );
+        assert!(closed_long.chars().count() <= 2800);
+        assert!(closed_long.ends_with("Approved once. Permission sent to the agent."));
+        assert!(
+            closed_long_blocks[0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 2800
+        );
 
         // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
         let hostile_tool = json!({
