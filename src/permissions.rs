@@ -467,6 +467,11 @@ fn is_sensitive_or_omitted_key(key: &str) -> bool {
         "passphrase",
         "passcode",
         "pwd",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "signingkey",
+        "sshkey",
         "cookie",
         "credential",
         "bearer",
@@ -590,10 +595,13 @@ fn has_secret_in_path_host(host_port: &str, path: &str) -> bool {
         .unwrap_or(host_port)
         .to_ascii_lowercase();
     let path_lower = path.to_ascii_lowercase();
+    let is_discord = host == "discord.com"
+        || host.ends_with(".discord.com")
+        || host == "discordapp.com"
+        || host.ends_with(".discordapp.com");
     host == "hooks.slack.com"
         || host.ends_with(".webhook.office.com")
-        || ((host == "discord.com" || host == "discordapp.com")
-            && path_lower.starts_with("/api/webhooks/"))
+        || (is_discord && path_lower.contains("/webhooks/"))
 }
 
 fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
@@ -641,15 +649,18 @@ fn sanitize_url_host_and_path(raw: &str, max_chars: usize) -> Option<String> {
         return None;
     }
     let origin = format!("{scheme}://{host_port}");
-    // Never truncate a long host into a misleading trusted-looking prefix.
-    if origin.chars().count() > max_chars {
+    let has_path = !path.is_empty() && path != "/";
+    let formatted = if has_path {
+        format!("{origin}{path}")
+    } else {
+        origin.clone()
+    };
+    // Never truncate a host (even its final character when a path causes ellipsis truncation).
+    let origin_len = origin.chars().count();
+    let formatted_len = formatted.chars().count();
+    if origin_len > max_chars || (formatted_len > max_chars && origin_len >= max_chars) {
         return None;
     }
-    let formatted = if path.is_empty() || path == "/" {
-        origin
-    } else {
-        format!("{origin}{path}")
-    };
     let clean = sanitize_inline(&formatted, max_chars);
     (!clean.is_empty()).then_some(clean)
 }
@@ -735,6 +746,53 @@ fn ordered_summary_keys(map: &serde_json::Map<String, Value>, mcp: bool) -> Vec<
     ordered
 }
 
+fn join_bounded_parts(
+    candidates: &[String],
+    total_count: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for (idx, item) in candidates.iter().enumerate() {
+        let item_len = item.chars().count();
+        let sep_len = if kept.is_empty() { 0 } else { 2 };
+        let remaining_after = total_count.saturating_sub(kept.len() + 1);
+        let suffix_len = if remaining_after > 0 {
+            format!(" (+{remaining_after} more)").chars().count()
+        } else {
+            0
+        };
+        if used + sep_len + item_len + suffix_len <= max_chars {
+            kept.push(item.as_str());
+            used += sep_len + item_len;
+        } else if kept.is_empty() && !item.contains("://") && idx == 0 {
+            // Non-URL first element can safely shorten while keeping room for suffix.
+            let budget = max_chars.saturating_sub(suffix_len);
+            let cut = sanitize_inline(item, budget);
+            if !cut.is_empty() {
+                let omitted = total_count.saturating_sub(1);
+                return Some(if omitted > 0 {
+                    format!("{cut} (+{omitted} more)")
+                } else {
+                    cut
+                });
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let omitted = total_count.saturating_sub(kept.len());
+    Some(if omitted > 0 {
+        format!("{} (+{omitted} more)", kept.join(", "))
+    } else {
+        kept.join(", ")
+    })
+}
+
 fn format_nested_object(
     obj: &serde_json::Map<String, Value>,
     mcp: bool,
@@ -746,7 +804,6 @@ fn format_nested_object(
     }
     let ordered = ordered_summary_keys(obj, mcp);
     let mut parts = Vec::new();
-    let mut shown = 0usize;
     for key in ordered {
         if parts.len() >= 3 {
             break;
@@ -760,20 +817,9 @@ fn format_nested_object(
             .and_then(|v| format_inline_value_for_key(key, v, mcp, depth, 44));
         if let Some(val) = val {
             parts.push(format!("{key_label}={val}"));
-            shown += 1;
         }
     }
-    if parts.is_empty() {
-        return None;
-    }
-    let omitted = obj.len().saturating_sub(shown);
-    let joined = if omitted > 0 {
-        format!("{} (+{omitted} more)", parts.join(", "))
-    } else {
-        parts.join(", ")
-    };
-    let clean = sanitize_inline(&joined, max_chars);
-    (!clean.is_empty()).then_some(clean)
+    join_bounded_parts(&parts, obj.len(), max_chars)
 }
 
 fn sanitize_inline_string_value(s: &str, url_key: bool, max_chars: usize) -> Option<String> {
@@ -821,16 +867,10 @@ fn format_inline_value_for_key(
                     _ => None,
                 })
                 .collect();
-            let hidden = items.len().saturating_sub(parts.len());
             if parts.is_empty() {
                 (!url_key).then(|| format!("{} item(s)", items.len()))
-            } else if hidden > 0 {
-                Some(sanitize_inline(
-                    &format!("{} (+{hidden} more)", parts.join(", ")),
-                    max_chars,
-                ))
             } else {
-                Some(sanitize_inline(&parts.join(", "), max_chars))
+                join_bounded_parts(&parts, items.len(), max_chars)
             }
         }
         Value::Object(obj) if !url_key && depth < 2 => {
@@ -847,8 +887,7 @@ fn dm_location_paths(tool: &Value) -> Vec<String> {
             items
                 .iter()
                 .filter_map(|item| item.get("path").and_then(Value::as_str))
-                .map(|p| sanitize_inline(p, 110))
-                .filter(|p| !p.is_empty())
+                .filter_map(|p| sanitize_inline_string_value(p, false, 110))
                 .collect()
         })
         .unwrap_or_default()
@@ -896,15 +935,10 @@ fn dm_summary_lines(tool: &Value) -> Option<String> {
 
     if !is_mcp && !showed_path && lines.len() < 5 {
         let locations = dm_location_paths(tool);
-        if !locations.is_empty() {
-            let preview: Vec<&str> = locations.iter().take(3).map(String::as_str).collect();
-            let hidden = locations.len().saturating_sub(preview.len());
-            let loc_val = if hidden > 0 {
-                format!("{} (+{hidden} more)", preview.join(", "))
-            } else {
-                preview.join(", ")
-            };
-            lines.push(format!("• Location: {}", sanitize_inline(&loc_val, 110)));
+        if !locations.is_empty()
+            && let Some(loc_val) = join_bounded_parts(&locations, locations.len(), 110)
+        {
+            lines.push(format!("• Location: {loc_val}"));
         }
     }
 
@@ -1887,7 +1921,7 @@ mod tests {
             );
         }
 
-        // URL parser edge cases and sensitive key boundaries.
+        // URL parser edge cases, array host-truncation safety, locations URL redaction, and sensitive key boundaries.
         let edge_tool = json!({
             "toolCallId": "mcp-edge",
             "title": "net / fetch_item",
@@ -1899,8 +1933,19 @@ mod tests {
                     "assigned_to": "bob",
                     "url1": "https://user:pa#ss@host.example.com/a?t=1",
                     "urlToFetch": "https://api.example.com/items/7;jsessionid=SESS_SECRET?q=1",
+                    "urls": [
+                        "https://one.example.com/a/very/long/path/segment/here",
+                        "https://two.example.com/b/very/long/path/segment/here",
+                        "https://accounts.google.com.evil.io/login"
+                    ],
                     "dsn": "postgres://dbuser:dbpass@db.example.com/prod",
                     "long_url": format!("https://{}.example.com/path", "a".repeat(120)),
+                    "discord_v10": "https://canary.discord.com/api/v10/webhooks/1/DISCORD_SECRET",
+                    "private_key_pem": "PEM_SECRET",
+                    "apiKeyValue": "APIKEY_VAL_SECRET",
+                    "access_key_id": "ACCESS_KEY_SECRET",
+                    "ssh_key_data": "SSH_KEY_SECRET",
+                    "signing_key_pem": "SIGNING_KEY_SECRET",
                     "encryption_key": "ENC_SECRET",
                     "client_key": "CLIENT_SECRET",
                     "keys": ["K1"],
@@ -1913,11 +1958,19 @@ mod tests {
         assert!(edge_dm.contains("Author: alice"));
         assert!(edge_dm.contains("Assigned to: bob"));
         assert!(edge_dm.contains("UrlToFetch: https://api.example.com/items/7"));
+        // Array of URLs must never truncate a later host into a misleading prefix.
+        assert!(!edge_dm.contains("accounts.google.com\u{2026}"));
         for secret in [
             "user:pa",
             "SESS_SECRET",
             "dbuser",
             "dbpass",
+            "DISCORD_SECRET",
+            "PEM_SECRET",
+            "APIKEY_VAL_SECRET",
+            "ACCESS_KEY_SECRET",
+            "SSH_KEY_SECRET",
+            "SIGNING_KEY_SECRET",
             "ENC_SECRET",
             "CLIENT_SECRET",
             "K1",
@@ -1927,15 +1980,51 @@ mod tests {
         ] {
             assert!(!edge_dm.contains(secret), "unexpected edge leak: {secret}");
         }
+        // Origin exactly max_chars long with a path must not lose its last host char.
+        let exact_origin = format!("https://{}.com", "a".repeat(98));
+        assert_eq!(exact_origin.chars().count(), 110);
+        assert_eq!(
+            sanitize_url_host_and_path(&exact_origin, 110).as_deref(),
+            Some(exact_origin.as_str())
+        );
+        assert_eq!(
+            sanitize_url_host_and_path(&format!("{exact_origin}/secret"), 110),
+            None
+        );
 
-        // Closed DM card with oversized heading stays <= 2800 chars and retains the complete outcome suffix.
+        // Non-MCP locations[].path containing a URL with credentials/query is sanitized.
+        let loc_url_tool = json!({
+            "toolCallId": "loc-url",
+            "title": "Read resource",
+            "locations": [{"path": "https://user:LOCPASS@host.example/x?token=LOCTOKEN"}]
+        });
+        let loc_url_dm =
+            json!(pending_blocks("id", "D0999", &loc_url_tool, &opts, 300_000)).to_string();
+        assert!(loc_url_dm.contains("Location: https://host.example/x"));
+        assert!(!loc_url_dm.contains("LOCPASS"));
+        assert!(!loc_url_dm.contains("LOCTOKEN"));
+
+        // truncate_section_text and closed_card truncation preserve exact 2800-char cap and outcome suffix.
+        assert_eq!(
+            truncate_section_text("a".repeat(3000), 2800)
+                .chars()
+                .count(),
+            2800
+        );
+        assert!(truncate_section_text("a".repeat(3000), 2800).ends_with('…'));
         let oversized_tool = json!({
             "toolCallId": "mcp-long",
-            "title": "x".repeat(2900),
+            "title": "x".repeat(1600),
             "rawInput": {
                 "server": "srv",
                 "tool": "act_now",
-                "arguments": {"summary": "y".repeat(200)}
+                "arguments": {
+                    "account": "a".repeat(110),
+                    "to": "b".repeat(110),
+                    "subject": "c".repeat(110),
+                    "title": "d".repeat(110),
+                    "summary": "e".repeat(110)
+                }
             }
         });
         let (closed_long, closed_long_blocks) = closed_card(
@@ -1955,6 +2044,15 @@ mod tests {
                 .count()
                 <= 2800
         );
+        // Directly verify the head_budget truncation preserves the full outcome suffix.
+        let outcome = "Approved once. Permission sent to the agent.";
+        let head_budget = 2800usize.saturating_sub(outcome.chars().count() + 1);
+        let forced = format!(
+            "{}\n{outcome}",
+            truncate_section_text("z".repeat(3200), head_budget)
+        );
+        assert_eq!(forced.chars().count(), 2800);
+        assert!(forced.ends_with(outcome));
 
         // Oversized or bidi-injected keys are sanitized and bounded cleanly under Slack's 3000-char limit.
         let hostile_tool = json!({

@@ -92,8 +92,8 @@ async def main():
             assert 'not how long permission lasts' in json.dumps(post)
             expected_path=str(workspace/'approved.txt')
             if len(expected_path)>110:expected_path=expected_path[:109]+'\u2026'
-            assert 'Explicitly approved' not in json.dumps(post)
-            assert expected_path in json.dumps(post)
+            assert 'Explicitly approved' not in json.dumps(post,ensure_ascii=False)
+            assert expected_path in post['blocks'][0]['text']['text']
             assert all(len(b['text']['text'])<=30 for b in buttons)
             for override in ({'user':{'id':'UOTHER'}},{'container':{'channel_id':'Dother','message_ts':post['ts']}},{'container':{'channel_id':post['channel'],'message_ts':'wrong-message'}},{'team':{'id':'Tother'}},{'api_app_id':'Aother'}):
                 await fixture.action(post,2,**override)
@@ -117,9 +117,9 @@ async def main():
             await until(lambda:any(p.get('channel')=='Dapproval' for p in fixture.updated),'buttons removed')
             assert count(home,"SELECT COUNT(*) FROM permissions WHERE status='approved'")==1
             closed=next(p for p in fixture.updated if p['channel']=='Dapproval')
-            assert 'Create the harmless approval-check file' in json.dumps(closed),closed
-            assert expected_path in json.dumps(closed),closed
-            assert 'Explicitly approved' not in json.dumps(closed),closed
+            assert 'Create the harmless approval-check file' in json.dumps(closed,ensure_ascii=False),closed
+            assert expected_path in closed['blocks'][0]['text']['text'],closed
+            assert 'Explicitly approved' not in json.dumps(closed,ensure_ascii=False),closed
             assert 'permission_details' in json.dumps(closed) and 'acp_permission' not in json.dumps(closed)
             assert 'Approved once' in json.dumps(closed)
             views_before=len(fixture.views)
