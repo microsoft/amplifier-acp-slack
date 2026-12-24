@@ -171,6 +171,129 @@ def diagnostic_image(value):
             'image_sha256': sha(value.encode('utf-8'))}
 
 
+class ParentSnapshotUnavailable(Exception):
+    def __init__(self, api, code, state='api_unavailable'):
+        self.api, self.code, self.state = api, int(code), state
+
+
+class ProcessBasicInformation(ctypes.Structure):
+    _fields_ = [('Reserved1', ctypes.c_void_p), ('PebBaseAddress', ctypes.c_void_p),
+                ('Reserved2', ctypes.c_void_p * 2), ('UniqueProcessId', ctypes.c_size_t),
+                ('InheritedFromUniqueProcessId', ctypes.c_size_t)]
+
+
+def ancestor_image_basename(value):
+    """Only a canonical bounded basename may leave the image-query buffer."""
+    name = unicodedata.normalize('NFC', value.replace('\\', '/').rsplit('/', 1)[-1])
+    if (not name or len(name) > 64 or name in ('.', '..') or name[-1:] in (' ', '.')
+            or any(unicodedata.category(char).startswith('C') or char in '<>:"/\\|?*' for char in name)):
+        return {'status': 'unknown', 'reason': 'invalid_or_long_basename'}
+    return {'status': 'known', 'basename': name}
+
+
+def windows_parent_snapshot(pid):
+    """One handle-bound PPID, not a process inventory. No argv/title/environment."""
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    native = ctypes.WinDLL('ntdll', use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]; kernel.CloseHandle.restype = w.BOOL
+    kernel.GetProcessTimes.argtypes = [w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4)]
+    kernel.GetProcessTimes.restype = w.BOOL
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+    kernel.QueryFullProcessImageNameW.restype = w.BOOL
+    query = native.NtQueryInformationProcess
+    query.argtypes = [w.HANDLE, w.ULONG, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+    query.restype = ctypes.c_long
+    handle = kernel.OpenProcess(0x1000, False, pid)  # Read-only limited query; no escalation.
+    if not handle:
+        raise ParentSnapshotUnavailable('OpenProcess', ctypes.get_last_error())
+    try:
+        before, after = [w.FILETIME() for _ in range(4)], [w.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in before)):
+            raise ParentSnapshotUnavailable('GetProcessTimes', ctypes.get_last_error())
+        info, size = ProcessBasicInformation(), w.ULONG()
+        status = query(handle, 0, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(size))
+        if status != 0 or size.value != ctypes.sizeof(info):
+            raise ParentSnapshotUnavailable('NtQueryInformationProcess', status)
+        image = {'status': 'unknown', 'reason': 'image_query_unavailable'}
+        try:
+            path, length = ctypes.create_unicode_buffer(32768), w.DWORD(32768)
+            if kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length)):
+                image = ancestor_image_basename(path.value)
+        except Exception:
+            pass  # Image failure cannot discard a valid PPID; no arbitrary error payload.
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in after)):
+            raise ParentSnapshotUnavailable('GetProcessTimes', ctypes.get_last_error())
+        def birth(times):
+            return times[0].dwLowDateTime | (times[0].dwHighDateTime << 32)
+        if info.UniqueProcessId != pid or birth(before) != birth(after) or not birth(before):
+            raise ValueError('Process generation unavailable')
+        return {'pid': pid, 'birth': birth(before),
+                'parent_pid': int(info.InheritedFromUniqueProcessId), 'image_basename': image,
+                'exit_time': after[1].dwLowDateTime | (after[1].dwHighDateTime << 32),
+                'liveness': 'unknown'}  # Exit time is informational; zero does not prove live.
+    finally:
+        if not kernel.CloseHandle(handle):
+            raise ParentSnapshotUnavailable('CloseHandle', ctypes.get_last_error())
+
+
+def parent_chain(identity, probe=windows_parent_snapshot, max_nodes=12):
+    """Bounded snapshot chain. Every PPID must come from that child's generation."""
+    result = {'nodes': [], 'status': 'unknown', 'reason': 'missing_generation',
+              'node_limit': 12, 'started_monotonic_ns': time.monotonic_ns(),
+              'limit': 'PPID snapshots bound to opened generations; gaps are unknown, not evidence of unrelatedness.'}
+    if (not identity or type(identity.get('pid')) is not int or identity['pid'] <= 0
+            or type(identity.get('birth')) is not int or identity['birth'] <= 0):
+        return result
+    pid, expected, seen, younger = identity['pid'], identity['birth'], set(), None
+    for _ in range(max(0, min(max_nodes, 12))):
+        if pid in seen:
+            result['reason'] = 'cycle'; break
+        seen.add(pid)
+        try:
+            node = probe(pid)
+            if (node.get('pid') != pid or type(node.get('birth')) is not int
+                    or node['birth'] <= 0 or type(node.get('parent_pid')) is not int
+                    or not 0 <= node['parent_pid'] <= 0xffffffff):
+                result['reason'] = 'invalid_snapshot'; break
+            if expected is not None and node['birth'] != expected:
+                result['reason'] = 'pid_reused'; break
+            # Ordering only rejects an impossible/ambiguous edge. It NEVER
+            # supplies the edge: PPID came from the same opened child handle.
+            if younger is not None and node['birth'] >= younger:
+                result['reason'] = 'parent_generation_unknown'; break
+            retained = {key: node[key] for key in ('pid', 'birth', 'parent_pid')}
+            for key in ('image_basename', 'exit_time', 'liveness'):
+                if key in node:
+                    retained[key] = node[key]
+            result['nodes'].append(retained)
+            if node['parent_pid'] == 0:
+                result['reason'] = 'no_parent_reported'; break
+            younger, pid, expected = node['birth'], node['parent_pid'], None
+        except Exception as error:
+            result.update(reason='snapshot_unavailable', query_pid=pid, error_type=type(error).__name__)
+            if isinstance(error, ParentSnapshotUnavailable):
+                result.update(api=error.api, code=error.code, snapshot_state=error.state)
+            break
+    else:
+        result['reason'] = 'node_limit'
+    result['finished_monotonic_ns'] = time.monotonic_ns()
+    return result
+
+
+def owned_root_associations(chain, roots):
+    # A positive exact generation match on a retained PPID chain is useful
+    # diagnostic evidence, NOT physical causation or a reason to pass the gate.
+    matches = [{'action': root['action'], 'pid': root['pid'], 'birth': root['birth']}
+               for root in roots if any(node['pid'] == root['pid'] and node['birth'] == root['birth']
+                                         for node in chain['nodes'])]
+    return {'matches': matches,
+            'status': 'owned_generation_on_snapshot_chain' if matches else 'unknown',
+            'limit': 'No match does not establish unrelatedness; snapshot ancestry is not window causation.'}
+
+
 def console_details(row):
     """One bounded metadata snapshot; never changes the window failure rule."""
     from ctypes import wintypes as w
@@ -254,17 +377,36 @@ class WindowsConsoleObserver:
         self.before = []
         self.new = {}
         self.details = {}
+        self.roots = []
+        self.root_lock = threading.Lock()
+        self.started_monotonic_ns = None
 
-    def remember(self, row, getter=console_details):
+    def owned_child(self, phase):
+        if (type(phase.get('pid')) is int and type(phase.get('birth')) is int
+                and phase['pid'] > 0 and phase['birth'] > 0):
+            with self.root_lock:
+                if len(self.roots) < 2:  # Actual CLI and separate fake install only.
+                    self.roots.append({key: phase[key] for key in ('action', 'pid', 'birth')})
+
+    def remember(self, row, getter=console_details, ancestry=parent_chain):
         key = (row['window'], row['pid'])
         first = key not in self.new
         self.new[key] = row  # Keep the original strict new-window predicate.
         if first and len(self.details) < 32:
+            observed = row.get('last_seen_monotonic_ns', time.monotonic_ns())
             try:
                 self.details[key] = getter(row)
             except Exception as error:
                 self.details[key] = {'window': row['window'], 'pid': row['pid'],
                                      'error_type': type(error).__name__}
+            detail = self.details[key]
+            detail['first_seen_monotonic_ns'] = observed
+            try:
+                identity = detail.get('process') if detail.get('window_pid_matches') else None
+                detail['parent_chain'] = ancestry(identity)
+            except Exception as error:
+                detail['parent_chain'] = {'nodes': [], 'status': 'unknown',
+                                          'reason': 'collector_error', 'error_type': type(error).__name__}
 
     @staticmethod
     def windows():
@@ -283,7 +425,8 @@ class WindowsConsoleObserver:
                 api.GetClassNameW(window, name, len(name))
                 if name.value in ('ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS'):
                     api.GetWindowThreadProcessId(window, ctypes.byref(pid))
-                    rows.append({'window': int(window), 'pid': pid.value, 'class': name.value})
+                    rows.append({'window': int(window), 'pid': pid.value, 'class': name.value,
+                                 'last_seen_monotonic_ns': time.monotonic_ns()})
             return len(rows) <= 64
         ok = api.EnumWindows(visit, 0)
         if not ok or len(rows) > 64:
@@ -291,6 +434,7 @@ class WindowsConsoleObserver:
         return rows
 
     def start(self):
+        self.started_monotonic_ns = time.monotonic_ns()
         if os.name != 'nt':
             return
         self.before = self.windows()
@@ -319,11 +463,22 @@ class WindowsConsoleObserver:
             self.thread.join(timeout=2)
             if self.thread.is_alive():
                 self.failure = 'ObserverJoinUnknown'
+        with self.root_lock:
+            roots = list(self.roots)
+        details = []
+        for detail in list(self.details.values()):
+            detail = dict(detail)
+            detail.setdefault('parent_chain', {'nodes': [], 'status': 'unknown', 'reason': 'collector_incomplete'})
+            detail['owned_root_associations'] = owned_root_associations(detail['parent_chain'], roots)
+            details.append(detail)
         return {'applicable': os.name == 'nt', 'samples': self.samples, 'failure_type': self.failure,
+                'started_monotonic_ns': self.started_monotonic_ns,
+                'finished_monotonic_ns': time.monotonic_ns(), 'owned_child_roots': roots,
                 'baseline': self.before, 'new_visible_windows': list(self.new.values()),
-                'new_window_details': list(self.details.values()), 'detail_limit': 32,
+                'new_window_details': details, 'detail_limit': 32,
                 'details_omitted': max(0, len(self.new) - len(self.details)),
-                'limit': 'Sampled visible console classes only; new windows are not attributed to a process tree and absence is not a universal no-flash proof.'}
+                'limit': 'Sampled visible console classes only; ancestry is diagnostic, gaps remain unknown and absence is not a universal no-flash proof.',
+                'timing_limit': 'Monotonic timestamps share this observer process clock; phase/window observations are not exact child exit/window creation times.'}
 
 
 def cli_command_matches(value, command, project=None):
@@ -537,7 +692,7 @@ def cli_output_snapshot(outputs, evidence, *, joined, returncode, cli_sha256, co
     return captured, summary
 
 
-def actual_cli_local_phase(binary, identity, folder, project, commands, manifest, receipt, save, evidence):
+def actual_cli_local_phase(binary, identity, folder, project, commands, manifest, receipt, save, evidence, observer=None):
     config = folder / 'cli-probe-config'
     if os.path.lexists(config) or any(os.path.lexists(project / name) for name in ('.env', '.venv')):
         raise AssertionError('Actual CLI requires a new empty isolated configuration')
@@ -549,6 +704,7 @@ def actual_cli_local_phase(binary, identity, folder, project, commands, manifest
     argv = [str(binary), '--config-dir', str(config), '--no-color', '--skip-update', '--verbose',
             'manifest', 'info', '--source', 'local']
     phase = {'action': 'actual_cli_local_manifest', 'status': 'dispatching',
+             'dispatch_monotonic_ns': time.monotonic_ns(),
              'cli_sha256': identity['sha256'], 'slack_disable_telemetry_env': True, 'fresh_empty_config': True,
              'call_limit_seconds': CLI_CALL_SECONDS,
              'environment_key_presence': {key: key in {name.upper() for name in env} for key in OS_ENVIRONMENT_KEYS},
@@ -560,12 +716,16 @@ def actual_cli_local_phase(binary, identity, folder, project, commands, manifest
         child = subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        phase.update(child_identity(child)); save()
+        phase.update(child_identity(child), identity_monotonic_ns=time.monotonic_ns())
+        if observer is not None:
+            observer.owned_child(phase)
+        save()
         # Match production's empty-input/piped-output boundary. Unlike run(),
         # communicate() leaves a timed-out child untouched; do not retry or kill.
         communicating = True
         outputs = child.communicate(input=b'', timeout=CLI_CALL_SECONDS)
     except BaseException as error:
+        phase['call_observed_end_monotonic_ns'] = time.monotonic_ns()
         phase.update(status='unknown_no_retry_no_kill', error_type=type(error).__name__, **cli_elapsed(started))
         if communicating:
             try:
@@ -584,7 +744,7 @@ def actual_cli_local_phase(binary, identity, folder, project, commands, manifest
         except BaseException as capture_error:
             phase['capture_error_type'] = type(capture_error).__name__
         raise
-    phase.update(cli_elapsed(started))
+    phase.update(cli_elapsed(started), call_observed_end_monotonic_ns=time.monotonic_ns())
     captured, summary = cli_output_snapshot(outputs, evidence, joined=True, returncode=child.returncode, cli_sha256=identity['sha256'])
     phase.update(summary, status='returned', returncode=child.returncode); save()
     if child.returncode or summary['output_overflow']:
@@ -635,13 +795,14 @@ def run(home, helper_path, helper_sha256, result):
         commands = {action: helper.hook_command(project, action) for action in ('hooks', 'manifest', 'install')}
         binary = helper_path.parent / 'slack-setup/bin' / (helper.WINDOWS_CLI_BINARY if os.name == 'nt' else 'slack')
         actual_cli_local_phase(binary, receipt['setup_cli'], folder, project, commands, manifest,
-                               receipt, save, result.with_name('native-hook-cli-evidence.json'))
+                               receipt, save, result.with_name('native-hook-cli-evidence.json'), observer=observer)
         for action in ('install',):
             command = helper.hook_command(project, action)
             argv = [str(expected), '-I', '-B', '-X', 'utf8', str(project / 'hooks.py'), action]
             env = shell_environment()
             env.update(SLACK_APP_TOKEN=FAKE['app_token'], SLACK_BOT_TOKEN=FAKE['bot_token'])
             phase = {'action': action, 'status': 'dispatching', 'command_sha256': sha(command.encode()),
+                     'dispatch_monotonic_ns': time.monotonic_ns(),
                      'scope': 'Direct private-Python fake install body; not native shell or CLI deploy',
                      'python_pe_subsystem': pe_subsystem(expected)}
             receipt['phases'].append(phase); save()
@@ -654,12 +815,15 @@ def run(home, helper_path, helper_sha256, result):
                 child = subprocess.Popen(argv, cwd=project, env=env, stdin=subprocess.DEVNULL,
                                          stdout=out, stderr=err,
                                          creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-                phase.update(child_identity(child)); save()
+                phase.update(child_identity(child), identity_monotonic_ns=time.monotonic_ns())
+                observer.owned_child(phase); save()
                 try:
                     child.wait(timeout=20)
                 except subprocess.TimeoutExpired:
                     phase['status'] = 'unknown_timeout_no_retry_no_kill'
                     raise
+                finally:
+                    phase['wait_end_monotonic_ns'] = time.monotonic_ns()
             stdout, stderr = read_small(stdout_path), read_small(stderr_path)
             phase.update(returncode=child.returncode, stdout_size=len(stdout), stderr_size=len(stderr),
                          stdout_sha256=sha(stdout), stderr_sha256=sha(stderr), status='returned')
@@ -697,6 +861,211 @@ def run(home, helper_path, helper_sha256, result):
 
 
 class PureContractTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Real Windows API self-process check')
+    def test_windows_real_parent_snapshot_and_native_layout(self):
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(ProcessBasicInformation), 48)
+            self.assertEqual(ProcessBasicInformation.UniqueProcessId.offset, 32)
+            self.assertEqual(ProcessBasicInformation.InheritedFromUniqueProcessId.offset, 40)
+        snapshot = windows_parent_snapshot(os.getpid())
+        self.assertEqual(snapshot['pid'], os.getpid())
+        self.assertGreater(snapshot['birth'], 0)
+        self.assertEqual(snapshot['parent_pid'], os.getppid())
+
+    def test_ancestor_image_basename_is_canonical_bounded_and_control_safe(self):
+        self.assertEqual(ancestor_image_basename('C:\\private\\e\u0301.exe'),
+                         {'status': 'known', 'basename': '\u00e9.exe'})
+        self.assertEqual(ancestor_image_basename('C:/private/' + '\U0001f680' * 64),
+                         {'status': 'known', 'basename': '\U0001f680' * 64})
+        for name in ('', '.', '..', 'x' * 65, 'bad\n.exe', 'bad\u202e.exe',
+                     'bad\x00.exe', 'bad:exe', 'bad"exe', 'bad.', 'bad ', '\ud800'):
+            self.assertEqual(ancestor_image_basename('C:/private/' + name)['status'], 'unknown')
+
+    def test_parent_chain_exact_owned_generation_and_no_match_stays_unknown(self):
+        nodes = {30: {'pid': 30, 'birth': 300, 'parent_pid': 20},
+                 20: {'pid': 20, 'birth': 200, 'parent_pid': 10},
+                 10: {'pid': 10, 'birth': 100, 'parent_pid': 0}}
+        chain = parent_chain({'pid': 30, 'birth': 300}, nodes.__getitem__)
+        self.assertEqual(chain['nodes'], list(nodes.values()))
+        self.assertEqual(chain['reason'], 'no_parent_reported')
+        roots = [{'action': 'actual_cli_local_manifest', 'pid': 20, 'birth': 200}]
+        self.assertEqual(owned_root_associations(chain, roots)['matches'], roots)
+        for root in ({'action': 'install', 'pid': 20, 'birth': 199},
+                     {'action': 'install', 'pid': 40, 'birth': 400}):
+            association = owned_root_associations(chain, [root])
+            self.assertEqual(association['status'], 'unknown')
+            self.assertEqual(association['matches'], [])
+        self.assertLessEqual(chain['started_monotonic_ns'], chain['finished_monotonic_ns'])
+
+    def test_parent_chain_reuse_disappearance_cycle_cap_and_invalid_snapshots(self):
+        from unittest.mock import Mock
+        identity = {'pid': 30, 'birth': 300}
+        first = {'pid': 30, 'birth': 300, 'parent_pid': 20}
+        cases = [
+            ([{'pid': 30, 'birth': 301, 'parent_pid': 20}], 'pid_reused', 0),
+            ([first, {'pid': 20, 'birth': 301, 'parent_pid': 0}], 'parent_generation_unknown', 1),
+            ([first, {'pid': 20, 'birth': 300, 'parent_pid': 0}], 'parent_generation_unknown', 1),
+            ([first, ProcessLookupError('private-not-retained')], 'snapshot_unavailable', 1),
+            ([first, {'pid': 20, 'birth': 200, 'parent_pid': 30}], 'cycle', 2),
+            ([{'pid': 31, 'birth': 300, 'parent_pid': 20}], 'invalid_snapshot', 0),
+            ([first, ParentSnapshotUnavailable('OpenProcess', 5)], 'snapshot_unavailable', 1)]
+        for values, reason, count in cases:
+            with self.subTest(reason=reason, values=repr(values)):
+                probe = Mock(side_effect=values)
+                result = parent_chain(identity, probe)
+                self.assertEqual(result['reason'], reason)
+                self.assertEqual(len(result['nodes']), count)
+                self.assertEqual(result['status'], 'unknown')
+                self.assertNotIn('private-not-retained', json.dumps(result))
+        self.assertEqual(result['api'], 'OpenProcess')
+        self.assertEqual(result['code'], 5)
+        probe = Mock(side_effect=lambda pid: {'pid': pid, 'birth': pid * 10, 'parent_pid': pid - 1})
+        result = parent_chain({'pid': 100, 'birth': 1000}, probe, max_nodes=1000)
+        self.assertEqual(result['reason'], 'node_limit')
+        self.assertEqual(probe.call_count, 12)
+        self.assertEqual(len(result['nodes']), 12)
+        probe.reset_mock()
+        self.assertEqual(parent_chain({'pid': 30}, probe)['reason'], 'missing_generation')
+        probe.assert_not_called()
+
+    def test_parent_snapshot_ppid_is_bound_to_same_limited_handle(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        events = []
+        def times(handle, created, *unused):
+            events.append(('birth', handle))
+            created._obj.dwLowDateTime = 300
+            return 1
+        def query(handle, kind, pointer, length, size):
+            events.append(('ppid', handle))
+            pointer._obj.UniqueProcessId = 30
+            pointer._obj.InheritedFromUniqueProcessId = 20
+            size._obj.value = length
+            return 0
+        def image(handle, flags, buffer, size):
+            events.append(('image', handle))
+            buffer.value = 'C:\\private\\ancestor.exe'
+            return 1
+        kernel = SimpleNamespace(OpenProcess=Mock(return_value=77), CloseHandle=Mock(return_value=1),
+                                 GetProcessTimes=Mock(side_effect=times),
+                                 QueryFullProcessImageNameW=Mock(side_effect=image))
+        native = SimpleNamespace(NtQueryInformationProcess=Mock(side_effect=query))
+        with patch.object(ctypes, 'WinDLL', side_effect=lambda name, **kw: kernel if name == 'kernel32' else native, create=True):
+            self.assertEqual(windows_parent_snapshot(30), {'pid': 30, 'birth': 300, 'parent_pid': 20,
+                             'image_basename': {'status': 'known', 'basename': 'ancestor.exe'},
+                             'exit_time': 0, 'liveness': 'unknown'})
+        self.assertEqual(events, [('birth', 77), ('ppid', 77), ('image', 77), ('birth', 77)])
+        kernel.OpenProcess.assert_called_once_with(0x1000, False, 30)
+        kernel.CloseHandle.assert_called_once_with(77)
+        # Unsupported API/access or size mismatch must never fabricate a PPID.
+        for status in (-1073741790, 1, 0):  # Zero status with missing returned size is unknown too.
+            native.NtQueryInformationProcess.side_effect = None
+            native.NtQueryInformationProcess.return_value = status
+            with patch.object(ctypes, 'WinDLL', side_effect=lambda name, **kw: kernel if name == 'kernel32' else native, create=True):
+                with self.assertRaises(ParentSnapshotUnavailable):
+                    windows_parent_snapshot(30)
+        native.NtQueryInformationProcess.side_effect = query
+        native.NtQueryInformationProcess.return_value = 0
+        def changed_times(handle, created, *unused):
+            created._obj.dwLowDateTime = 301 if kernel.GetProcessTimes.call_count % 2 == 0 else 300
+            return 1
+        kernel.GetProcessTimes.side_effect = changed_times
+        kernel.GetProcessTimes.reset_mock()
+        with patch.object(ctypes, 'WinDLL', side_effect=lambda name, **kw: kernel if name == 'kernel32' else native, create=True):
+            with self.assertRaises(ValueError):
+                windows_parent_snapshot(30)
+        self.assertEqual(kernel.CloseHandle.call_count, 5)
+        def exited_times(handle, created, exited, *unused):
+            created._obj.dwLowDateTime = 300
+            exited._obj.dwLowDateTime = 400
+            return 1
+        kernel.GetProcessTimes.side_effect = exited_times
+        kernel.QueryFullProcessImageNameW.side_effect = OSError('private-not-retained')
+        with patch.object(ctypes, 'WinDLL', side_effect=lambda name, **kw: kernel if name == 'kernel32' else native, create=True):
+            snapshot = windows_parent_snapshot(30)
+        self.assertEqual(snapshot['parent_pid'], 20)
+        self.assertEqual(snapshot['birth'], 300)
+        self.assertEqual(snapshot['exit_time'], 400)
+        self.assertEqual(snapshot['liveness'], 'unknown')
+        self.assertEqual(snapshot['image_basename']['status'], 'unknown')
+        self.assertNotIn('private-not-retained', json.dumps(snapshot))
+        self.assertEqual(kernel.CloseHandle.call_count, 6)
+        kernel.QueryFullProcessImageNameW.side_effect = None
+        kernel.QueryFullProcessImageNameW.return_value = 0
+        with patch.object(ctypes, 'WinDLL', side_effect=lambda name, **kw: kernel if name == 'kernel32' else native, create=True):
+            snapshot = windows_parent_snapshot(30)
+        self.assertEqual(snapshot['parent_pid'], 20)
+        self.assertEqual(snapshot['image_basename']['status'], 'unknown')
+        chain = parent_chain({'pid': 30, 'birth': 300}, lambda pid: snapshot, max_nodes=1)
+        self.assertEqual(chain['nodes'][0]['exit_time'], 400)
+        self.assertEqual(chain['nodes'][0]['image_basename']['status'], 'unknown')
+        self.assertEqual(chain['nodes'][0]['liveness'], 'unknown')
+
+    def test_parent_chain_collection_bounded_to_first_32_and_late_root_registration(self):
+        from unittest.mock import Mock
+        observer = WindowsConsoleObserver()
+        node = {'pid': 30, 'birth': 300, 'parent_pid': 0}
+        collector = Mock(side_effect=lambda identity: parent_chain(identity, lambda pid: node))
+        getter = lambda row: {'process': {'pid': 30, 'birth': 300}, 'window_pid_matches': True}
+        for i in range(40):
+            row = {'window': i, 'pid': 30}
+            observer.remember(row, getter, collector)
+            observer.remember(row, getter, collector)
+        observer.owned_child({'action': 'actual_cli_local_manifest', 'pid': 30, 'birth': 300})
+        result = observer.finish()
+        self.assertEqual(collector.call_count, 32)
+        self.assertEqual(len(result['new_visible_windows']), 40)
+        for row in result['new_window_details']:
+            self.assertEqual(row['owned_root_associations']['matches'], result['owned_child_roots'])
+            self.assertLessEqual(row['first_seen_monotonic_ns'], row['parent_chain']['started_monotonic_ns'])
+
+    def test_console_strict_gate_ignores_all_attribution(self):
+        # Evaluate the maintained run() predicate itself, not a parallel gate.
+        import ast
+        tree = ast.parse(Path(__file__).read_text(encoding='utf-8'))
+        run_function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'run')
+        statement = next(node for node in ast.walk(run_function) if isinstance(node, ast.If)
+                    and isinstance(node.test, ast.BoolOp)
+                    and 'new_visible_windows' in ast.unparse(node.test))
+        gate = statement.test
+        compiled = compile(ast.Expression(body=gate), '<maintained-console-gate>', 'eval')
+        body = compile(ast.Module(body=[statement], type_ignores=[]), '<maintained-console-if>', 'exec')
+        for status in ('owned_generation_on_snapshot_chain', 'unknown', 'definitely_unrelated'):
+            for failure, windows, expected in [(None, [], False), ('ObserverJoinUnknown', [], True),
+                                               (None, [{'pid': 30}], True)]:
+                console = {'failure_type': failure, 'new_visible_windows': windows,
+                           'owned_root_associations': {'status': status}}
+                self.assertEqual(bool(eval(compiled, {'receipt': {'console': console}})), expected)
+                if expected:
+                    with self.assertRaisesRegex(AssertionError, 'Native console observation failed'):
+                        exec(body, {'receipt': {'console': console}})
+                else:
+                    exec(body, {'receipt': {'console': console}})
+
+    def test_window_first_and_last_seen_have_separate_meanings(self):
+        observer = WindowsConsoleObserver()
+        observer.remember({'window': 1, 'pid': 30, 'last_seen_monotonic_ns': 100}, lambda row: {})
+        observer.remember({'window': 1, 'pid': 30, 'last_seen_monotonic_ns': 200}, lambda row: {})
+        result = observer.finish()
+        self.assertEqual(result['new_window_details'][0]['first_seen_monotonic_ns'], 100)
+        self.assertEqual(result['new_visible_windows'][0]['last_seen_monotonic_ns'], 200)
+
+    def test_parent_collection_bracket_gap_and_collector_error_remain_unknown(self):
+        from unittest.mock import Mock
+        observer = WindowsConsoleObserver()
+        collector = Mock(side_effect=lambda identity: parent_chain(identity, Mock()))
+        observer.remember({'window': 1, 'pid': 30},
+                          lambda row: {'process': {'pid': 30, 'birth': 300}, 'window_pid_matches': False},
+                          collector)
+        collector.assert_called_once_with(None)
+        self.assertEqual(observer.finish()['new_window_details'][0]['parent_chain']['reason'], 'missing_generation')
+        collector = Mock(side_effect=OSError('private-not-retained'))
+        observer.remember({'window': 2, 'pid': 30}, lambda row: {}, collector)
+        result = observer.finish()
+        self.assertEqual(len(result['new_visible_windows']), 2)
+        self.assertEqual(result['new_window_details'][1]['parent_chain']['reason'], 'collector_error')
+        self.assertNotIn('private-not-retained', json.dumps(result))
+
     @staticmethod
     def cli_transcript(project):
         commands = {'hooks': 'private-python hooks', 'manifest': 'private-python manifest', 'install': 'private-python install'}
@@ -766,12 +1135,12 @@ class PureContractTests(unittest.TestCase):
                     self.assertEqual(kwargs[name], subprocess.PIPE)
                 (Path(argv[2])/'credentials.json').write_text('{}')
                 return child
-            receipt={'phases':[]};save=Mock()
+            receipt={'phases':[]};save=Mock();observer=WindowsConsoleObserver()
             with patch.dict(os.environ, {'SLACK_TOKEN':'never-use','SLACK_CONFIG_DIR':'never-use','OPENAI_API_KEY':'never-use','DENO_AUTH_TOKENS':'never-use'}), \
                     patch.object(subprocess,'Popen',side_effect=launch) as popen, \
-                    patch(__name__+'.child_identity',return_value={'pid':42}), \
+                    patch(__name__+'.child_identity',return_value={'pid':42,'birth':123}), \
                     patch.object(time,'monotonic',side_effect=[100,100.125]):
-                actual_cli_local_phase(binary, {'sha256':file_sha(binary)}, root, project, commands, manifest, receipt, save, root/'evidence.json')
+                actual_cli_local_phase(binary, {'sha256':file_sha(binary)}, root, project, commands, manifest, receipt, save, root/'evidence.json', observer=observer)
             self.assertEqual(popen.call_count,1);child.communicate.assert_called_once_with(input=b'',timeout=120)
             child.kill.assert_not_called();child.terminate.assert_not_called()
             phase=receipt['phases'][0]
@@ -781,6 +1150,10 @@ class PureContractTests(unittest.TestCase):
             self.assertEqual(set(phase['environment_key_presence']),set(OS_ENVIRONMENT_KEYS))
             self.assertTrue(all(type(value) is bool for value in phase['environment_key_presence'].values()))
             self.assertNotIn('never-use',json.dumps(receipt))
+            self.assertLessEqual(phase['dispatch_monotonic_ns'],phase['identity_monotonic_ns'])
+            self.assertLessEqual(phase['identity_monotonic_ns'],phase['call_observed_end_monotonic_ns'])
+            self.assertEqual(observer.finish()['owned_child_roots'],
+                             [{'action':'actual_cli_local_manifest','pid':42,'birth':123}])
 
     def test_actual_cli_unknown_preserves_original_timeout_without_kill_or_retry(self):
         from unittest.mock import Mock
@@ -1027,10 +1400,20 @@ class PureContractTests(unittest.TestCase):
         image = diagnostic_image('\U0001f680' * 1024)
         windows = [{'window': i, 'pid': 42, 'process': {'pid': 42, 'birth': 1, **image}}
                    for i in range(32)]
+        nodes = [{'pid': 0xffffffff - i, 'birth': 0xffffffffffffffff - i, 'parent_pid': 0xffffffff - i - 1,
+                  'image_basename': ancestor_image_basename('\U0001f680' * 64),
+                  'exit_time': 0xffffffffffffffff, 'liveness': 'unknown'}
+                 for i in range(12)]
+        for row in windows:
+            row.update(parent_chain={'nodes': nodes, 'status': 'unknown', 'reason': 'node_limit',
+                                      'started_monotonic_ns': 10**18, 'finished_monotonic_ns': 10**18},
+                       first_seen_monotonic_ns=10**18,
+                       owned_root_associations={'matches': [{'action': 'actual_cli_local_manifest',
+                                                              'pid': 0xffffffff, 'birth': 0xffffffffffffffff}]})
         phases = [{'action': action, 'child': {'pid': 42, 'birth': 1, **image}}
                   for action in ('hooks', 'manifest', 'install')]
         encoded = json.dumps({'new_window_details': windows, 'phases': phases}, indent=2).encode('utf-8')
-        self.assertLess(len(encoded), LIMIT // 2)  # Reserve half for all other fixed metadata.
+        self.assertLess(len(encoded), LIMIT - 128 * 1024)  # Reserve 128 KiB for remaining fixed metadata.
 
     def test_console_details_use_limited_handle_and_keep_visibility_separate(self):
         from types import SimpleNamespace
@@ -1074,7 +1457,8 @@ class PureContractTests(unittest.TestCase):
         self.assertEqual(user.GetWindowThreadProcessId.call_count, 2)
         observer = WindowsConsoleObserver()
         row = {'window': 1, 'pid': 42, 'class': 'ConsoleWindowClass'}
-        observer.remember(row, lambda unused: result)
+        observer.remember(row, lambda unused: result,
+                          lambda identity: parent_chain(identity, lambda pid: {'pid': pid, 'birth': (1 << 32) | 123, 'parent_pid': 0}))
         self.assertEqual(observer.finish()['new_visible_windows'], [row])
 
     def test_console_detail_bound_does_not_drop_failure_rows_or_repeat_queries(self):
@@ -1099,7 +1483,11 @@ class PureContractTests(unittest.TestCase):
         observer.remember(row, failed)
         result = observer.finish()
         self.assertEqual(result['new_visible_windows'], [row])
-        self.assertEqual(result['new_window_details'], [{'window': 1, 'pid': 42, 'error_type': 'OSError'}])
+        detail = result['new_window_details'][0]
+        self.assertEqual(detail['error_type'], 'OSError')
+        self.assertEqual(detail['parent_chain']['reason'], 'missing_generation')
+        self.assertEqual(detail['owned_root_associations']['status'], 'unknown')
+        self.assertNotIn('Do not retain', json.dumps(result))
 
     def test_fixed_posix_command_preserves_fields(self):
         value = '../../../runtime/python/bin/python3 -I -B -X utf8 ./hooks.py hooks'
