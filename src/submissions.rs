@@ -26,7 +26,7 @@ pub struct Inspect {
     pub sources: Vec<Source>,
 }
 impl Source {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         [
             &self.team,
             &self.channel,

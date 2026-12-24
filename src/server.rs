@@ -124,6 +124,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/activity", get(activity))
         .route("/api/v1/submissions/inspect", post(submissions))
+        .route("/api/v1/submissions/tools/inspect", post(tool_evidence))
         .route("/api/v1/conversations", get(conversations))
         .route(
             "/api/v1/conversations/{id}/mode",
@@ -912,6 +913,10 @@ async fn token_delete(
 }
 fn operations() -> Value {
     json!([
+        {"path":"submissions/tools/inspect","methods":["POST"],"scope":"observe",
+         "read_only":true,"max_limit":100,"capture":"prospective",
+         "authority":"local_configured_connection_records_not_acp_audience_grant",
+         "semantic_tool_success":"not_established"},
         {"path":"updates","methods":["GET"],"scope":"observe"},{"path":"updates","methods":["POST"],"scope":"admin"},{"path":"updates/policy","methods":["PUT"],"scope":"admin"},
         {"path":"identity","methods":["GET"],"scope":"observe"},{"path":"identity","methods":["POST"],"scope":"admin"},{"path":"identity/credential","methods":["PUT","DELETE"],"scope":"admin"},{"path":"config","methods":["GET","PUT"],"scope":"admin"},{"path":"status","methods":["GET"],"scope":"observe"},{"path":"lifecycle","methods":["POST"],"scope":"admin"},{"path":"saved-connection","methods":["POST"],"scope":"admin"},{"path":"credentials/slack","methods":["POST"],"scope":"admin"},{"path":"check","methods":["POST"],"scope":"admin"},{"path":"manifest","methods":["GET"],"scope":"admin"},{"path":"media/readiness","methods":["POST"],"scope":"admin"},{"path":"media/enable","methods":["POST"],"scope":"admin"},{"path":"setup/slack","methods":["GET","POST"],"scope":"admin"},{"path":"setup/complete","methods":["POST"],"scope":"admin"},{"path":"questions","methods":["GET"],"scope":"admin"},{"path":"questions/{id}/decision","methods":["POST"],"scope":"admin"},{"path":"permissions","methods":["GET"],"scope":"admin"},{"path":"permissions/{id}/decision","methods":["POST"],"scope":"admin"},{"path":"submissions/inspect","methods":["POST"],"scope":"observe"},{"path":"activity","methods":["GET"],"scope":"observe"},{"path":"conversations","methods":["GET"],"scope":"observe"},{"path":"conversations/{id}/mode","methods":["GET","POST"],"scope":"admin"},{"path":"secrets","methods":["GET"],"scope":"admin"},{"path":"secrets/{name}","methods":["PUT","DELETE"],"scope":"admin"},{"path":"tokens","methods":["GET","POST"],"scope":"admin"},{"path":"tokens/{id}","methods":["DELETE"],"scope":"admin"},{"path":"views","methods":["GET","POST"],"scope":"ui"},{"path":"views/{id}","methods":["GET"],"scope":"ui"},{"path":"views/{id}/commands","methods":["POST"],"scope":"ui"},{"path":"views/{id}/ack","methods":["POST"],"scope":"ui"}
     ])
@@ -932,6 +937,7 @@ async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
 }
 pub fn openapi_value() -> Value {
     let mut schemas = json!({
+        "ToolEvidenceInspect":schemars::schema_for!(crate::tool_evidence::Inspect),
         "SubmissionsInspect":schemars::schema_for!(crate::submissions::Inspect),
         "Config":schemars::schema_for!(Config),
         "SavedConnection":schemars::schema_for!(crate::connection::Command),
@@ -950,7 +956,7 @@ pub fn openapi_value() -> Value {
         "ViewCommands":{"type":"object","required":["expected_revision","commands"],"properties":{"expected_revision":{"type":"integer"},"commands":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","required":["type"],"properties":{"type":{"enum":["navigate","set_draft","set_filter","select_conversation","focus","scroll","open_modal","close_modal"]}}}}}},
         "ViewAck":{"type":"object","required":["revision"],"properties":{"revision":{"type":"integer"},"status":{"enum":["applied","error"]}}}
     });
-    for name in ["Config", "SubmissionsInspect"] {
+    for name in ["Config", "SubmissionsInspect", "ToolEvidenceInspect"] {
         if let Some(defs) = schemas[name].as_object_mut().unwrap().remove("$defs") {
             for (name, schema) in defs.as_object().into_iter().flatten() {
                 schemas
@@ -979,6 +985,7 @@ pub fn openapi_value() -> Value {
                 }
             }
             let body = match (method, path) {
+                ("POST", "submissions/tools/inspect") => Some("ToolEvidenceInspect"),
                 ("POST", "submissions/inspect") => Some("SubmissionsInspect"),
                 ("PUT", "config") => Some("ConfigUpdate"),
                 ("PUT", "updates/policy") => Some("UpdatePolicy"),
@@ -1337,6 +1344,39 @@ async fn serve_inner(home: PathBuf, open_browser: bool, managed: bool) -> Result
     signal_task.abort();
     result?;
     Ok(())
+}
+
+async fn tool_evidence(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::tool_evidence::Inspect>,
+) -> ApiResult<Json<Value>> {
+    // This credential authorizes local configured-connection observations.
+    // It neither obtains nor substitutes for an ACP conversation grant.
+    auth::check(&state, &headers, "observe", false)?;
+    request
+        .validate()
+        .map_err(|_| ApiError::bad("Invalid tool evidence selectors"))?;
+    let unavailable = || {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Tool evidence storage unavailable; coverage unknown".into(),
+            Some(json!({"coverage":"unknown","storage_failure":true})),
+        )
+    };
+    let store = Store::open(&state.home).map_err(|_| unavailable())?;
+    crate::tool_evidence::inspect(&store, &state.instance_config(), &request)
+        .map(Json)
+        .map_err(|error| {
+            if error
+                .downcast_ref::<crate::tool_evidence::InvalidSelectors>()
+                .is_some()
+            {
+                ApiError::bad("Invalid tool evidence selectors or expired cursor")
+            } else {
+                unavailable()
+            }
+        })
 }
 
 async fn submissions(

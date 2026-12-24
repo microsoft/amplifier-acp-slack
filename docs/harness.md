@@ -85,3 +85,153 @@ The profile's authoritative shape and retention limits belong to
 [Instance's harness interface](https://github.com/microsoft/amplifier-constellation-instance/blob/main/docs/harness.md).
 A terminal response, a published Slack message and completed work remain separate
 under the umbrella [work-continuity agreement](https://github.com/microsoft/amplifier-constellation/blob/main/contracts/work-continuity.md).
+
+## Inspect prospective ACP tool observations
+
+`POST /api/v1/submissions/tools/inspect` is a read-only management operation,
+advertised in the descriptor operations and OpenAPI. It uses the existing
+management `observe` credential, which authorizes local records of the configured
+connection. **This is not same-audience ACP authorization.** Knowing a source
+tuple or session ID is a selector, not a grant. The endpoint does not issue,
+refresh, replace or bypass an ACP conversation grant. Observe credentials can
+now read retained tool/server names as well as call IDs and statuses within this
+configured-connection scope. Names and IDs are chosen by the selected endpoint;
+bounded machine-token validation does not guarantee they contain no sensitive
+data. Treat this management role and its retained observations accordingly.
+
+The request has exactly one required `source` with the six fields used above,
+required `session_id`, required `limit` (1–100 records), and optional integer
+`cursor` (zero initially). Unknown fields and invalid selectors are rejected.
+Every read checks the current configured team/channel scope and the exact source,
+context and session. A nonzero cursor must itself belong to that same retained
+source/session; an expired or mismatched cursor requires a restart with zero.
+The service returns at most `limit` items and a `next_cursor` or null. Pages are
+a current projection, not a snapshot: restart at zero to refresh updates to
+previously paged calls. Empty pages mean unknown, not "no tools ran."
+Each cursor admission and page read shares one database read transaction, so
+retention cannot remove a cursor between admission and that page's snapshot.
+Invalid selectors/expired cursors return 400; storage errors return a safe 500
+with `coverage: unknown` and `storage_failure: true`, never raw database details.
+
+Each prompt has a `kind: prompt` record, even if no tool notification arrived.
+Tool records (`kind: tool_call`) repeat their attempt metadata and contain only:
+
+- bounded machine-token ACP `call_id`, plus the endpoint's optional status enum
+  (`pending`, `in_progress`, `completed`, `failed`);
+- optional strictly validated structured identity under the advertised profile
+  below, and `dispatched_seen` (whether `in_progress` was observed);
+- local observation timestamps for the initial `tool_call` notification and
+  terminal status, if each was seen, with explicit missing-start/terminal flags;
+- job, context, exact session, prompt request ID and an endpoint digest, never
+  its command, environment or credentials;
+- prompt transport state/time and coverage flags for malformed/oversize updates,
+  retention truncation and ledger write errors.
+
+Every attempt also records connector control-flow `origin` (`source_prompt`,
+`direct_retry`, `continuation`, `agent_wake`, or `unknown`), its ambient flag,
+and whether the configured local huddle records identify its exact conversation
+as a huddle (null if unavailable). Scheduled continuations and wakes can copy an
+old human trigger: their source tuple is a historical linkage, **not a new human
+request**. A source prompt may itself be bot-originated; origin is not human
+identity proof. Reconsideration prompts have separate attempts. Ambient and
+huddle flags are independent of origin.
+
+`status_source: acp_endpoint` identifies the boundary of this evidence.
+Standard ACP alone supplies no structured tool identity. If this selected
+transport's initialize result advertises
+`agentCapabilities._meta["com.microsoft.amplifier.tool"] = {"version":1}`,
+the first live `tool_call` may supply the same namespace in `_meta`:
+`{"version":1,"kind":"builtin","name":"clock"}` or
+`{"version":1,"kind":"mcp","server":"sensors","name":"observe"}`.
+Only these exact fields are accepted. Names, server and call IDs are machine
+tokens of 1–128 ASCII alphanumeric or underscore, hyphen, period or colon characters.
+Only retained call ID/status/kind and the dedicated identity fields are validated
+for size, type and allowed values; arbitrary discarded content is not serialized,
+cloned or subjected to an evidence-layer update-size limit. Large tool output
+therefore does not erase valid metadata. The transport's separate framing limits
+still apply. Unsupported, missing or invalid identities remain unknown. No later
+announcement can upgrade an initially unknown identity. Conflicting or invalid
+subsequent identity clears it permanently; omitted metadata on ordinary terminal
+updates is expected and preserves the initial binding.
+An initial call with omitted status defaults to pending, as specified by ACP;
+an omitted status on a later update leaves the current status unchanged.
+
+Each call has a permanent `conflict` flag. Conflicting terminal statuses in
+either order, reusing a terminal call ID for another initial announcement, or
+conflicting identity makes the record non-proving: identity and status become
+null, and no later notification can restore them. Observation timestamps and
+previously seen dispatch are not erased, but cannot prove a successful result.
+The attempt's malformed flag also records this condition.
+
+The profile's producer contract defines identity from its resolved tool registry,
+not model arguments. A retained identity reports
+`identity_coverage: advertised_endpoint_registry_v1`; this remains the selected
+endpoint's claim, not independent trust in an arbitrary peer. Otherwise the
+identity is null with an explicit unknown/unsupported reason. Titles, `toolName`,
+arbitrary `_meta`, raw input/output, arguments, content, reasoning and raw errors
+are never projected or persisted. Identity is never inferred from display text.
+Synthetic ACP `kind: think` calls retain only bounded `kind: non_tool` markers
+with a null tool projection and cannot supply external-tool identity proof.
+Invalid first sightings may retain bounded `kind: invalid_update` markers with a
+null tool projection, so later metadata cannot rehabilitate an invalid identity.
+
+`dispatched_seen: true` means an endpoint `in_progress` status was seen, not
+independently proven dispatch. Its source is `acp_endpoint_in_progress`.
+An initial pending announcement followed by failed (for example a denied call)
+does not imply dispatch. Initial `started_observed_at` is the announcement time,
+not the action's start. Missing dispatch updates remain unknown.
+
+There is no separate negotiated semantic outcome contract: `tool_success` stays
+`unknown`, including for `completed` and `failed`. For example, the inspected
+native runtime maps completed to an `Ok` result with neither `isError: true` nor
+`success: false`; failed also covers rejected/failed paths. That is a producer
+implementation interpretation, not a generic domain-success guarantee and not
+an excuse to parse `rawOutput` or infer completion of the user's objective.
+Prompt `end_turn`, a tool's status and Slack publication are separate facts.
+
+Capture starts only after an actual non-participation `session/prompt` is sent
+and closes on its first terminal response. Session setup/load requests and their
+ordinary replay processing happen outside this window, as do participation
+decisions and source-receipt reads. **Queued/delayed same-session notifications
+can still arrive inside a later window:** ACP does not independently correlate
+these updates to a specific prompt. The connector cannot exclude that case or
+upgrade the window relationship to independently proven fresh named-tool work.
+Updates processed after a prompt terminal are not captured for that prompt.
+A retry that actually sends a new response prompt gets a separate
+attempt; the reader never sends a prompt. Source linkage identifies the
+originating job, not an exclusive causal source after in-flight steering.
+ACP updates lack per-call source/request correlation; the recorded relationship
+is the exact-session active-prompt observation window, not stronger proof.
+
+The SQLite projection keeps at most 1,000 prompt attempts globally, with at most
+100 calls per attempt (plus its prompt record), discarding the oldest attempts.
+Call overflow and invalid/oversize retained fields leave explicit coverage flags.
+Rows whose jobs are gone cannot be read. A crash leaves an open prompt and
+unknown terminal; ordinary early exit/transport loss is explicitly unknown.
+Persistence failure never stops or retries the actual work, and never establishes
+full coverage. Each observation's call state and coverage updates share one
+transaction. A failed write is flagged immediately and retried on subsequent
+observation, finish and Drop, including early exits. If storage remains unwritable
+even that flag cannot be durably established: open/absent/error coverage remains
+unknown, never complete. Missing updates remain unknown even when no flag was set.
+Evidence schema initialization is nonfatal to connector operation, uses complete
+additive table definitions rather than check-then-ALTER, and does not migrate
+unreleased experimental schemas. A failed/incompatible evidence store yields safe
+storage failure on inspection instead of stopping actual connector work.
+Retention is bounded independently of job lifetime; there is no historical
+backfill or synthesis from messages, model claims or work reports.
+
+For source fixtures, `tool_evidence::{initialize, Recorder, Inspect, inspect}`
+is public. `Recorder::begin(&store, job_id, session_id, endpoint, &request_id)`
+uses standard ACP with no optional identity assumed.
+`Recorder::begin_with_init(&store, job_id, session_id, endpoint, &request_id, &init)`
+also accepts the actual initialize result from that transport for profile
+validation. These compatibility constructors leave origin unknown.
+`Recorder::begin_with_context(&store, job_id, session_id, endpoint, &request_id, capture)`
+accepts `CaptureContext { init, origin, ambient }`; the driver obtains it via
+`CaptureContext::from_input(&init, input, ambient, direct_retry)` using actual
+continuation/wake/retry control flow. All constructors must be called only after a real response prompt send; `observe(&update)` takes
+the update object from an exact-session live notification; `finish(&response)`
+takes its matching prompt response. Dropping an unfinished recorder preserves
+unknown outcome. `Store::open` initializes the additive tables. These helpers do
+not themselves authenticate HTTP callers; the management route does.

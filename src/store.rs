@@ -104,6 +104,10 @@ impl Store {
         crate::channel_post::initialize(&store)?;
         crate::context::initialize(&store)?;
         crate::wake::initialize(&store)?;
+        if crate::tool_evidence::initialize(&store).is_err() {
+            // Optional observations must never prevent actual connector work.
+            eprintln!("ACP tool evidence storage unavailable; coverage unknown");
+        }
         Ok(store)
     }
     pub fn recover(&mut self) -> Result<()> {

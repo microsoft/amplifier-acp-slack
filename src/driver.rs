@@ -798,6 +798,21 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
         params["_meta"][crate::submissions::META] = metadata.clone();
     }
     let mut id = client.peer.send_request("session/prompt", params)?;
+    // Prospective observation window only. Setup requests are outside it;
+    // delayed same-session updates lack independent per-prompt correlation.
+    // The recorder never changes prompt/permission/delivery policy.
+    let mut evidence = if deciding {
+        None
+    } else {
+        Some(crate::tool_evidence::Recorder::begin_with_context(
+            &store,
+            input["job_id"].as_str().unwrap_or(""),
+            &sid,
+            &endpoint,
+            &json!(id),
+            crate::tool_evidence::CaptureContext::from_input(&init, input, ambient, false),
+        ))
+    };
     let mut output = String::new();
     let mut media: Vec<crate::media::OutputFile> = Vec::new();
     let mut media_omitted = false;
@@ -950,6 +965,11 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
             continue;
         }
         if v.get("method").is_none() && v["id"] == id {
+            // Close at the first terminal, before any receipt-read RPC or
+            // deferred steering settlement can consume more notifications.
+            if let Some(recorder) = evidence.as_mut() {
+                recorder.finish(&v);
+            }
             if pending_steer.is_some() {
                 // An evaluated attention trigger cannot be blindly re-offered.
                 // Resolve its offer and, if idle, the definite steering refusal
@@ -1129,6 +1149,14 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                     params["_meta"][crate::submissions::META] = metadata.clone();
                 }
                 id = client.peer.send_request("session/prompt", params)?;
+                evidence = Some(crate::tool_evidence::Recorder::begin_with_context(
+                    &store,
+                    input["job_id"].as_str().unwrap_or(""),
+                    &sid,
+                    &endpoint,
+                    &json!(id),
+                    crate::tool_evidence::CaptureContext::from_input(&init, input, ambient, false),
+                ));
                 continue;
             }
             let huddle_delivery =
@@ -1157,6 +1185,14 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
                 media.clear();
                 media_omitted = false;
                 id = client.peer.send_request("session/prompt", json!({"sessionId":sid,"prompt":[{"type":"text","text":"This is a direct conversation or explicit address. Provide a brief final reply to the latest user message; do not silently apply a previous group participation rule. Do not repeat any work or tools already performed. If and only if the user explicitly asked for no response, return the explicit_silence_request pass described above."}]}))?;
+                evidence = Some(crate::tool_evidence::Recorder::begin_with_context(
+                    &store,
+                    input["job_id"].as_str().unwrap_or(""),
+                    &sid,
+                    &endpoint,
+                    &json!(id),
+                    crate::tool_evidence::CaptureContext::from_input(&init, input, ambient, true),
+                ));
                 continue;
             }
             if c.media.outgoing {
@@ -1266,6 +1302,9 @@ async fn turn(c: &Config, home: &Path, input: &Value) -> Result<Decision> {
         }
         if v["method"] == "session/update" && v["params"]["sessionId"] == sid {
             let u = &v["params"]["update"];
+            if let Some(recorder) = evidence.as_mut() {
+                recorder.observe(u);
+            }
             if !deciding && let Some(utterance) = public_speech.observe(u, speech_completed)? {
                 public_utterances += 1;
                 crate::public_speech::enqueue(

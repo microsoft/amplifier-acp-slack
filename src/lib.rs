@@ -61,4 +61,5 @@ pub mod native_manager;
 pub mod native_update;
 
 pub mod submissions;
+pub mod tool_evidence;
 pub mod wake;
