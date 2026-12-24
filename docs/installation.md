@@ -163,7 +163,9 @@ credential-file privacy validation is supported. Prepare
 the credential through the Instance's supported token controls; do not copy its
 owner/control fallback credential. For connected tools, request the intended
 `acp` and `tools:use` scopes there. This connector neither issues nor broadens
-Instance credentials.
+Instance credentials. The reference must be outside this connector's
+API-managed `secrets` directory, so delegated secret-management access cannot
+overwrite or delete the active owner-controlled credential.
 
 First disconnect through the saved connection control, or pause a standalone
 connection, and wait for its runtime and delivery to settle. Rotation refuses

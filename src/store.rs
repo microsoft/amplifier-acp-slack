@@ -229,12 +229,17 @@ impl Store {
             old.acp.credential_file == new.acp.credential_file,
             "Use the owner ACP credential rotation operation to change the credential reference"
         );
+        ensure!(
+            old.acp.credential_file.is_none()
+                || crate::driver::endpoint_key(old) == crate::driver::endpoint_key(new),
+            "A rotated credential remains bound to its verified ACP endpoint"
+        );
         let bound: i64 = self.db.query_row(
             "SELECT (SELECT COUNT(*) FROM messages)+(SELECT COUNT(*) FROM session_bindings)",
             [],
             |r| r.get(0),
         )?;
-        if bound > 0 || old.acp.credential_file.is_some() {
+        if bound > 0 {
             ensure!(
                 old.slack.team_id == new.slack.team_id
                     && old.slack.app_id == new.slack.app_id

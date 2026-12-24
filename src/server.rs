@@ -252,7 +252,12 @@ fn immutable_identity(state: &AppState, old: &Config, new: &Config) -> ApiResult
             "Adapter ID, installation owner and sign-in transport cannot be changed",
         ));
     }
-    if state.observed()? || old.acp.credential_file.is_some() {
+    if old.acp.credential_file.is_some() && driver::endpoint_key(old) != driver::endpoint_key(new) {
+        return Err(ApiError::bad(
+            "A rotated credential remains bound to its verified ACP endpoint",
+        ));
+    }
+    if state.observed()? {
         let identity = |c: &Config| json!({"team":c.slack.team_id,"app":c.slack.app_id,"user":c.slack.bot_user_id,"bot":c.slack.bot_id,"command":c.acp.command,"args":c.acp.args,"cwd":c.acp.cwd,"env":c.acp.env,"secret_env":c.acp.secret_env});
         if identity(old) != identity(new) {
             return Err(ApiError::bad(

@@ -615,6 +615,96 @@ async fn generic_config_put_cannot_change_credentials_command_or_args_with_histo
 }
 
 #[tokio::test]
+async fn rotation_before_setup_allows_slack_identity_but_freezes_acp_endpoint() {
+    let f = Fixture::new();
+    assert!(!f.state.observed().unwrap());
+    let (status, response) = f.rotate(f.body()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let rotated = f.state.instance_config();
+    let mut configured = rotated.clone();
+    configured.slack.team_id = "T0123456789".into();
+    configured.slack.app_id = "A0123456789".into();
+    configured.slack.bot_user_id = "U0123456789".into();
+    configured.slack.bot_id = "B0123456789".into();
+    assert!(!configured.enabled);
+    let (status, response) = request(
+        f.state.clone(),
+        "PUT",
+        "/api/v1/config",
+        Some(&f.token),
+        None,
+        json!({"expected_revision":rotated.revision,"config":configured}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    configured.revision = rotated.revision + 1;
+    assert_eq!(
+        serde_json::to_value(f.state.instance_config()).unwrap(),
+        serde_json::to_value(&configured).unwrap(),
+    );
+    let saved = f.config_bytes();
+    for field in ["command", "target"] {
+        let mut changed = configured.clone();
+        if field == "command" {
+            changed.acp.command = "different-agent-instance".into();
+        } else {
+            changed.acp.args[2] = f.root.join("different-instance").to_str().unwrap().into();
+        }
+        let (status, response) = request(
+            f.state.clone(),
+            "PUT",
+            "/api/v1/config",
+            Some(&f.token),
+            None,
+            json!({"expected_revision":configured.revision,"config":changed}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {response}");
+        assert_eq!(f.config_bytes(), saved);
+    }
+    // Neither configuration save may make a Slack call or an extra ACP probe.
+    assert!(!f.root.join("secrets/slack.json").exists());
+    f.assert_initialize_only(2);
+}
+
+#[tokio::test]
+async fn managed_secrets_are_not_rotation_references_even_for_the_owner() {
+    let f = Fixture::new();
+    let candidate = f.root.join("secrets/custom-token");
+    private_write(&candidate, SECRET.as_bytes()).unwrap();
+    let mut body = f.body();
+    body["credential_file"] = json!(candidate);
+    f.rejected(body.clone(), StatusCode::BAD_REQUEST, 0).await;
+    assert_eq!(fs::read_to_string(&candidate).unwrap(), SECRET);
+    let issued =
+        auth::issue_token(&f.state, "fixture delegated admin", &["admin".into()], 300).unwrap();
+    let token = issued["token"].as_str().unwrap();
+    let before = f.config_bytes();
+    let (status, response) = request(
+        f.state.clone(),
+        "PUT",
+        "/api/v1/secrets/unrelated-fixture",
+        Some(token),
+        None,
+        json!({"value":"fictional-unrelated-value"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        fs::read_to_string(f.root.join("secrets/unrelated-fixture")).unwrap(),
+        "fictional-unrelated-value",
+    );
+    for attempted in [body, f.body()] {
+        let (status, response) =
+            request(f.state.clone(), "POST", ROUTE, Some(token), None, attempted).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+    }
+    assert_eq!(f.config_bytes(), before);
+    assert!(f.state.instance_config().acp.credential_file.is_none());
+    f.assert_initialize_only(0);
+}
+
+#[tokio::test]
 async fn generic_config_put_cannot_introduce_credential_reference_without_history() {
     let f = Fixture::new();
     let before = f.config_bytes();

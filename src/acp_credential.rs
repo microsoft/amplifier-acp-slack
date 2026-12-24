@@ -146,6 +146,12 @@ pub async fn rotate(
         .map_err(|_| ApiError::bad("An expected instance UUID is required"))?;
     validate_reference(&old, &body.credential_file)
         .map_err(|_| ApiError::bad("Unsupported attachment or non-private credential reference"))?;
+    let secrets = std::fs::canonicalize(state.home.join("secrets"))?;
+    if Path::new(&body.credential_file).starts_with(secrets) {
+        return Err(ApiError::bad(
+            "Use an owner-controlled credential outside the connector's API-managed secrets directory",
+        ));
+    }
     let mut candidate = old.clone();
     candidate.acp.credential_file = Some(body.credential_file);
     candidate.revision = old
