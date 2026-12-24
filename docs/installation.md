@@ -185,6 +185,23 @@ After an unknown response, inspect the current configuration and audit revision
 before another request. A successful rotation proves identity initialization,
 not token scope or a connected tool invocation; verify those separately.
 
+Before a deliberate downgrade to a binary predating `acp.credential_file`,
+keep the patched binary running, pause and settle the connection, and use this
+same owner-only operation with a fresh `expected_revision`, the same
+`expected_instance_id`, and explicit `"credential_file": null`. The field must
+be present; omission is rejected. This deliberately restores the existing
+implicit credential policy, which can have broader authority: it is a rollback
+operation, not a way to obtain connected-tool access. Both current and implicit
+attachments must initialize as the expected Instance, under the same locks and
+settled-delivery checks. Verify the new revision and that the field is omitted
+from persisted configuration before invoking the maintained binary rollback.
+Do not perform such a downgrade while the reference is present, or repair the
+configuration on disk after a failed rollback. If implicit authentication cannot
+be verified, retain the patched binary and reconcile through owner controls;
+never clear bindings, delivery evidence or history. This pre-downgrade sequence
+does not change the updater's recovery journal or authorize replay of an
+interrupted update.
+
 ## Staying up
 
 The service installed from source uses `Restart=always`. It comes back five

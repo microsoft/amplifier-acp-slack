@@ -947,7 +947,7 @@ async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
 }
 pub fn openapi_value() -> Value {
     let mut schemas = json!({
-        "AcpCredentialRotation":{"type":"object","additionalProperties":false,"required":["expected_revision","expected_instance_id","credential_file"],"properties":{"expected_revision":{"type":"integer","minimum":0},"expected_instance_id":{"type":"string","format":"uuid"},"credential_file":{"type":"string"}},"description":"Owner-only same-instance credential-file rotation for a paused local Instance attachment. Initializes old and candidate attachments only; creates no session or prompt. Read config after an unknown response; do not replay."},
+        "AcpCredentialRotation":{"type":"object","additionalProperties":false,"required":["expected_revision","expected_instance_id","credential_file"],"properties":{"expected_revision":{"type":"integer","minimum":0},"expected_instance_id":{"type":"string","format":"uuid"},"credential_file":{"type":["string","null"]}},"description":"Owner-only same-instance credential-file rotation for a paused local Instance attachment. Explicit null restores the implicit credential before a compatible downgrade; omission is rejected. Initializes old and candidate attachments only; creates no session or prompt. Read config after an unknown response; do not replay."},
         "SubmissionsInspect":schemars::schema_for!(crate::submissions::Inspect),
         "Config":schemars::schema_for!(Config),
         "SavedConnection":schemars::schema_for!(crate::connection::Command),

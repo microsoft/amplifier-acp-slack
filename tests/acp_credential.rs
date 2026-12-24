@@ -159,12 +159,12 @@ impl Fixture {
             "INSERT INTO events VALUES('retained-event',1);
              INSERT INTO contexts(id,version,last_human) VALUES('fixture-context',7,'retained-source');
              INSERT INTO messages VALUES('C_FIXTURE','1.0','fixture-context','source-revision','{\"text\":\"retained history\"}');
-             INSERT INTO jobs(id,context,trigger,status,created,updated) VALUES('retained-job','fixture-context','{}','done',1,2);
+             INSERT INTO jobs(id,context,trigger,status,created,updated) VALUES('retained-job','fixture-context','{}','speak',1,2);
              INSERT INTO outbox(id,job_id,context,channel,thread,text,status,created,available,slack_ts) VALUES('retained-outbox','retained-job','fixture-context','C_FIXTURE','1.0','retained reply','sent',1,1,'2.0');
              INSERT INTO outbox_parts VALUES('retained-outbox',0,'retained-client-id','retained reply','sent','2.0');
              INSERT INTO public_speech(id,job_id,message_id,part,context,channel,thread,text,status,created,available,slack_ts) VALUES('retained-speech','retained-job','speech',0,'fixture-context','C_FIXTURE','1.0','retained speech','sent',1,1,'3.0');
              INSERT INTO prompt_attempts VALUES('retained-job',1);
-             INSERT INTO turn_receipts VALUES('retained-job','{\"outcome\":\"done\"}',2);"
+             INSERT INTO turn_receipts VALUES('retained-job','{\"decision\":\"speak\",\"text\":\"retained reply\",\"reason\":\"fixture\"}',2);"
         ).unwrap();
         self.state
             .set_record("fixture", "retained", json!({"evidence":"keep"}))
@@ -912,8 +912,8 @@ async fn read_only_admission_inode_is_reused_and_still_serializes_rotation() {
 }
 
 #[tokio::test]
-async fn pending_running_or_speak_jobs_refuse_rotation_without_discarding_evidence() {
-    for status in ["pending", "running", "speak"] {
+async fn pending_or_running_jobs_refuse_rotation_without_discarding_evidence() {
+    for status in ["pending", "running"] {
         let f = Fixture::new();
         f.seed_history();
         f.state
@@ -927,11 +927,21 @@ async fn pending_running_or_speak_jobs_refuse_rotation_without_discarding_eviden
 }
 
 #[tokio::test]
-async fn ready_sending_and_uncertain_delivery_refuse_rotation_and_preserve_receipts() {
+async fn speak_jobs_with_unsettled_delivery_refuse_rotation_and_preserve_receipts() {
     for table in ["outbox", "public_speech"] {
         for status in ["ready", "sending", "uncertain"] {
             let f = Fixture::new();
             f.seed_history();
+            let job_status: String = f
+                .state
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT status FROM jobs WHERE id='retained-job'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(job_status, "speak");
             f.state
                 .db
                 .lock()
@@ -940,6 +950,91 @@ async fn ready_sending_and_uncertain_delivery_refuse_rotation_and_preserve_recei
                 .unwrap();
             let response = f.rejected(f.body(), StatusCode::CONFLICT, 0).await;
             assert!(response.to_string().contains("unsettled_work_or_delivery"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_null_clears_rotated_reference_preserving_settled_speak_history() {
+    let f = Fixture::new();
+    f.seed_history();
+    let (status, response) = f.rotate(f.body()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let old = f.state.instance_config();
+    assert_eq!(old.acp.credential_file.as_deref(), f.credential.to_str());
+    let retained = history(&f.state);
+    f.assert_actual_endpoint_binding().await;
+    let mut body = f.body();
+    body["credential_file"] = Value::Null;
+    let (status, response) = f.rotate(body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["revision"], old.revision + 1);
+    assert_eq!(response["instance_id"], INSTANCE);
+    assert_eq!(response["enabled"], false);
+    let new = f.state.instance_config();
+    let mut expected = serde_json::to_value(&old).unwrap();
+    expected["revision"] = json!(old.revision + 1);
+    expected["acp"]
+        .as_object_mut()
+        .unwrap()
+        .remove("credential_file");
+    assert_eq!(serde_json::to_value(&new).unwrap(), expected);
+    let persisted: Value = serde_json::from_slice(&f.config_bytes()).unwrap();
+    assert_eq!(persisted, expected);
+    assert!(persisted["acp"].get("credential_file").is_none());
+    assert!(new.acp.credential_file.is_none());
+    assert!(!new.enabled);
+    assert_eq!(endpoint(&new), endpoint(&old));
+    assert_eq!(history(&f.state), retained);
+    f.assert_actual_endpoint_binding().await;
+    f.assert_initialize_only(4);
+    let log = f.protocol();
+    let mut explicit_args = old.acp.args.clone();
+    explicit_args.extend(["--token-file".into(), f.credential.to_str().unwrap().into()]);
+    assert_eq!(log[2]["argv"], json!(explicit_args));
+    assert_eq!(log[3]["argv"], json!(old.acp.args));
+    assert_eq!(fs::read_to_string(&f.credential).unwrap(), SECRET);
+}
+
+#[tokio::test]
+async fn clearing_reference_requires_explicit_key_and_current_revision() {
+    let f = Fixture::new();
+    f.seed_history();
+    let (status, response) = f.rotate(f.body()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let mut missing = f.body();
+    missing.as_object_mut().unwrap().remove("credential_file");
+    f.rejected(missing, StatusCode::UNPROCESSABLE_ENTITY, 2)
+        .await;
+    let mut stale = f.body();
+    stale["credential_file"] = Value::Null;
+    stale["expected_revision"] = json!(f.state.instance_config().revision - 1);
+    f.rejected(stale, StatusCode::CONFLICT, 2).await;
+    assert_eq!(
+        f.state.instance_config().acp.credential_file.as_deref(),
+        f.credential.to_str()
+    );
+}
+
+#[tokio::test]
+async fn clear_identity_or_handshake_failure_retains_previous_explicit_reference() {
+    // Fixture names describe launch form: candidate-mode is explicit
+    // --token-file; old-mode is implicit. Clearing reverses the probe order.
+    for (which, probes) in [("candidate", 3), ("old", 4)] {
+        for mode in ["wrong", "fail", "missing", "malformed", "version"] {
+            let f = Fixture::new();
+            f.seed_history();
+            let (status, response) = f.rotate(f.body()).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            f.mode(which, mode);
+            let mut body = f.body();
+            body["credential_file"] = Value::Null;
+            f.rejected(body, StatusCode::BAD_REQUEST, probes).await;
+            assert_eq!(
+                f.state.instance_config().acp.credential_file.as_deref(),
+                f.credential.to_str(),
+            );
+            assert_eq!(fs::read_to_string(&f.credential).unwrap(), SECRET);
         }
     }
 }

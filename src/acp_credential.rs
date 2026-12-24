@@ -78,7 +78,18 @@ pub(crate) fn validate_reference(c: &Config, reference: &str) -> Result<()> {
 pub struct Rotation {
     expected_revision: u64,
     expected_instance_id: String,
-    credential_file: String,
+    // Explicit null is an owner-requested return to the existing implicit
+    // credential, e.g. before downgrading to a pre-reference binary. Omission
+    // must not silently request that authentication-policy change.
+    #[serde(deserialize_with = "explicit_reference")]
+    credential_file: Option<String>,
+}
+
+fn explicit_reference<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)
 }
 
 fn lock(home: &Path, name: &str) -> ApiResult<std::fs::File> {
@@ -135,7 +146,7 @@ pub async fn rotate(
         ));
     }
     let busy: i64 = state.db.lock().unwrap().query_row(
-        "SELECT (SELECT COUNT(*) FROM jobs WHERE status IN ('pending','running','speak'))+(SELECT COUNT(*) FROM outbox WHERE status IN ('ready','sending','uncertain'))+(SELECT COUNT(*) FROM public_speech WHERE status IN ('ready','sending','uncertain'))",
+        "SELECT (SELECT COUNT(*) FROM jobs WHERE status IN ('pending','running'))+(SELECT COUNT(*) FROM outbox WHERE status IN ('ready','sending','uncertain'))+(SELECT COUNT(*) FROM public_speech WHERE status IN ('ready','sending','uncertain'))",
         [], |r| r.get(0))?;
     if busy != 0 {
         return Err(ApiError::conflict(
@@ -144,16 +155,21 @@ pub async fn rotate(
     }
     uuid::Uuid::parse_str(&body.expected_instance_id)
         .map_err(|_| ApiError::bad("An expected instance UUID is required"))?;
-    validate_reference(&old, &body.credential_file)
+    let reference = body
+        .credential_file
+        .as_deref()
+        .or(old.acp.credential_file.as_deref())
+        .ok_or_else(|| ApiError::bad("No explicit credential reference to clear"))?;
+    validate_reference(&old, reference)
         .map_err(|_| ApiError::bad("Unsupported attachment or non-private credential reference"))?;
     let secrets = std::fs::canonicalize(state.home.join("secrets"))?;
-    if Path::new(&body.credential_file).starts_with(secrets) {
+    if Path::new(reference).starts_with(secrets) {
         return Err(ApiError::bad(
             "Use an owner-controlled credential outside the connector's API-managed secrets directory",
         ));
     }
     let mut candidate = old.clone();
-    candidate.acp.credential_file = Some(body.credential_file);
+    candidate.acp.credential_file = body.credential_file;
     candidate.revision = old
         .revision
         .checked_add(1)
