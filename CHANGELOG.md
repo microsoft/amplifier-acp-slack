@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.18.7
+
+Expands 1:1 DM Slack approval cards to show bounded, redacted inline context for
+non-MCP tools (via a strict target-metadata allowlist plus `locations` fallback),
+nested MCP/tool object fields, and sanitized `url`/`uri` host+path values, and
+retains the redacted DM summary on closed approval cards while preserving
+shared-channel privacy and secret redaction. See
+[release notes](docs/releases/0.18.7.md).
+
 ## 0.18.6
 
 Adds optional `--tls` per-installation local CA & loopback HTTPS provisioning
