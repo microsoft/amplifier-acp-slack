@@ -85,6 +85,9 @@ pub fn advance(s: &AppState, c: Command) -> ApiResult<Value> {
         };
     }
     let _lock = s.connection_lock.lock().unwrap();
+    // Configuration may have changed while waiting for a credential rotation.
+    // Capture the operation's initial state only after lifecycle serialization.
+    let config = s.instance_config();
     let rid = c.request_id.as_deref().unwrap();
     let mut op = if let Some(old) = s.get_record("connection_operations", rid)? {
         if old["command"]["connection_id"] != c.connection_id

@@ -1,4 +1,5 @@
 pub mod acp_auth;
+pub mod acp_credential;
 mod answer;
 pub mod attention;
 pub mod auth;

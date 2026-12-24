@@ -151,6 +151,38 @@ changing the Slack identity or ACP endpoint requires another installation so an
 unrelated agent cannot inherit its transcripts accidentally. Upgrading an agent
 behind an unchanged entrypoint remains independent of this connector.
 
+### Rotate a local Instance ACP credential without replacing the connection
+
+On Unix, for an existing `agent-instance acp --home /absolute/instance/home` attachment,
+the installation owner can use `api POST credentials/acp --body-file FILE`.
+The private JSON input contains only `expected_revision`,
+`expected_instance_id` (the known Instance UUID), and `credential_file` (an
+absolute canonical private regular file in an owner-controlled private directory,
+containing the new scoped ACP token). Other platforms fail closed until equivalent
+credential-file privacy validation is supported. Prepare
+the credential through the Instance's supported token controls; do not copy its
+owner/control fallback credential. For connected tools, request the intended
+`acp` and `tools:use` scopes there. This connector neither issues nor broadens
+Instance credentials.
+
+First disconnect through the saved connection control, or pause a standalone
+connection, and wait for its runtime and delivery to settle. Rotation refuses
+active work, pending connection operations, and ready/sending/uncertain speech.
+Do not clear uncertain evidence to make rotation proceed. It holds the existing
+admission and runtime locks and initializes both attachments with no offered
+file/terminal capabilities. Both must report the expected Instance UUID.
+No session, prompt, or Slack message is sent by rotation.
+
+Only the separate `acp.credential_file` reference and configuration revision
+change. Command, target home, working directory, Slack identity, client approval
+policy, conversation/session mappings and delivery records remain unchanged.
+Ordinary configuration writes cannot change this reference. Other launch
+profiles, including credentials embedded in argv, are deliberately unsupported.
+The connection remains paused; reconnect explicitly using its normal control.
+After an unknown response, inspect the current configuration and audit revision
+before another request. A successful rotation proves identity initialization,
+not token scope or a connected tool invocation; verify those separately.
+
 ## Staying up
 
 The service installed from source uses `Restart=always`. It comes back five

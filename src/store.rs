@@ -225,12 +225,16 @@ impl Store {
         Ok(json!({"items":items}))
     }
     pub fn assert_endpoint_change_allowed(&self, old: &Config, new: &Config) -> Result<()> {
+        ensure!(
+            old.acp.credential_file == new.acp.credential_file,
+            "Use the owner ACP credential rotation operation to change the credential reference"
+        );
         let bound: i64 = self.db.query_row(
             "SELECT (SELECT COUNT(*) FROM messages)+(SELECT COUNT(*) FROM session_bindings)",
             [],
             |r| r.get(0),
         )?;
-        if bound > 0 {
+        if bound > 0 || old.acp.credential_file.is_some() {
             ensure!(
                 old.slack.team_id == new.slack.team_id
                     && old.slack.app_id == new.slack.app_id

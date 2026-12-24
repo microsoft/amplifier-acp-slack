@@ -325,6 +325,10 @@ impl Client {
             crate::config::check_private(&path)?;
             cmd.env(k, std::fs::read_to_string(path)?.trim_end());
         }
+        if let Some(path) = &c.acp.credential_file {
+            crate::acp_credential::validate_reference(c, path)?;
+            cmd.args(["--token-file", path]);
+        }
         let mut child = cmd.spawn().context("Could not launch ACP client command")?;
         let tree = process::ProcessTree::attach(&child)?;
         let input = child.stdin.take().context("Missing ACP stdin")?;
@@ -387,6 +391,31 @@ pub async fn check(c: &Config, home: &Path) -> Result<Value> {
         ensure!(session["sessionId"].is_string(),"Agent did not return a session");
         Ok(json!({"ok":true,"protocol_version":1,"agent_info":init["agentInfo"],"load_session":init["agentCapabilities"]["loadSession"]==true,"authentication":crate::acp_auth::authentication(&init),"note":"ACP handshake and session creation succeeded. No prompt or Slack message was sent."}))
     }).await.context("ACP connection check timed out")?
+}
+/// Credential migration probes only initialization, never sessions or prompts.
+pub(crate) async fn credential_identity(c: &Config, home: &Path) -> Result<String> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut client = Client::start(c, home).await?;
+        let init = client
+            .peer
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion":1,
+                    "clientInfo":{"name":"acp-slack-adapter","version":env!("CARGO_PKG_VERSION")},
+                    "clientCapabilities":{}
+                }),
+            )
+            .await?;
+        ensure!(init["protocolVersion"] == 1, "ACP version mismatch");
+        let id = init["_meta"]["io.github.bkrabach.agent-instance"]["instanceId"]
+            .as_str()
+            .context("Endpoint did not attest an instance identity")?;
+        uuid::Uuid::parse_str(id)?;
+        Ok(id.to_owned())
+    })
+    .await
+    .context("ACP identity initialization timed out")?
 }
 const IDENTITY_NAMESPACE: &str = "com.microsoft.amplifier.identity";
 const IDENTITY_GET: &str = "_amplifier/identity/get";
