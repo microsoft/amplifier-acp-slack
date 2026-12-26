@@ -90,6 +90,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/auth/session", get(auth::session))
         .route("/api/v1/auth/logout", post(auth::logout))
         .route("/api/v1/config", get(config_get).put(config_put))
+        .route(
+            "/api/v1/credentials/acp",
+            post(crate::acp_credential::rotate),
+        )
         .route("/api/v1/status", get(status))
         .route("/api/v1/lifecycle", post(lifecycle))
         .route("/api/v1/saved-connection", post(crate::connection::api))
@@ -248,6 +252,11 @@ fn immutable_identity(state: &AppState, old: &Config, new: &Config) -> ApiResult
             "Adapter ID, installation owner and sign-in transport cannot be changed",
         ));
     }
+    if old.acp.credential_file.is_some() && driver::endpoint_key(old) != driver::endpoint_key(new) {
+        return Err(ApiError::bad(
+            "A rotated credential remains bound to its verified ACP endpoint",
+        ));
+    }
     if state.observed()? {
         let identity = |c: &Config| json!({"team":c.slack.team_id,"app":c.slack.app_id,"user":c.slack.bot_user_id,"bot":c.slack.bot_id,"command":c.acp.command,"args":c.acp.args,"cwd":c.acp.cwd,"env":c.acp.env,"secret_env":c.acp.secret_env});
         if identity(old) != identity(new) {
@@ -279,6 +288,11 @@ pub fn replace_config(
         let mut old = state.config.write().unwrap();
         if old.revision != expected {
             return Err(ApiError::conflict(json!({"revision":old.revision})));
+        }
+        if old.acp.credential_file != config.acp.credential_file {
+            return Err(ApiError::bad(
+                "Use the owner ACP credential rotation operation to change the credential reference",
+            ));
         }
         immutable_identity(state, &old, &config)?;
         // Declaring a workspace before setup: reject a name or address given as its ID.
@@ -912,6 +926,7 @@ async fn token_delete(
 }
 fn operations() -> Value {
     json!([
+        {"path":"credentials/acp","methods":["POST"],"scope":"admin","owner_only":true},
         {"path":"updates","methods":["GET"],"scope":"observe"},{"path":"updates","methods":["POST"],"scope":"admin"},{"path":"updates/policy","methods":["PUT"],"scope":"admin"},
         {"path":"identity","methods":["GET"],"scope":"observe"},{"path":"identity","methods":["POST"],"scope":"admin"},{"path":"identity/credential","methods":["PUT","DELETE"],"scope":"admin"},{"path":"config","methods":["GET","PUT"],"scope":"admin"},{"path":"status","methods":["GET"],"scope":"observe"},{"path":"lifecycle","methods":["POST"],"scope":"admin"},{"path":"saved-connection","methods":["POST"],"scope":"admin"},{"path":"credentials/slack","methods":["POST"],"scope":"admin"},{"path":"check","methods":["POST"],"scope":"admin"},{"path":"manifest","methods":["GET"],"scope":"admin"},{"path":"media/readiness","methods":["POST"],"scope":"admin"},{"path":"media/enable","methods":["POST"],"scope":"admin"},{"path":"setup/slack","methods":["GET","POST"],"scope":"admin"},{"path":"setup/complete","methods":["POST"],"scope":"admin"},{"path":"questions","methods":["GET"],"scope":"admin"},{"path":"questions/{id}/decision","methods":["POST"],"scope":"admin"},{"path":"permissions","methods":["GET"],"scope":"admin"},{"path":"permissions/{id}/decision","methods":["POST"],"scope":"admin"},{"path":"submissions/inspect","methods":["POST"],"scope":"observe"},{"path":"activity","methods":["GET"],"scope":"observe"},{"path":"conversations","methods":["GET"],"scope":"observe"},{"path":"conversations/{id}/mode","methods":["GET","POST"],"scope":"admin"},{"path":"secrets","methods":["GET"],"scope":"admin"},{"path":"secrets/{name}","methods":["PUT","DELETE"],"scope":"admin"},{"path":"tokens","methods":["GET","POST"],"scope":"admin"},{"path":"tokens/{id}","methods":["DELETE"],"scope":"admin"},{"path":"views","methods":["GET","POST"],"scope":"ui"},{"path":"views/{id}","methods":["GET"],"scope":"ui"},{"path":"views/{id}/commands","methods":["POST"],"scope":"ui"},{"path":"views/{id}/ack","methods":["POST"],"scope":"ui"}
     ])
@@ -932,6 +947,7 @@ async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiRe
 }
 pub fn openapi_value() -> Value {
     let mut schemas = json!({
+        "AcpCredentialRotation":{"type":"object","additionalProperties":false,"required":["expected_revision","expected_instance_id","credential_file"],"properties":{"expected_revision":{"type":"integer","minimum":0},"expected_instance_id":{"type":"string","format":"uuid"},"credential_file":{"type":["string","null"]}},"description":"Owner-only same-instance credential-file rotation for a paused local Instance attachment. Explicit null restores the implicit credential before a compatible downgrade; omission is rejected. Initializes old and candidate attachments only; creates no session or prompt. Read config after an unknown response; do not replay."},
         "SubmissionsInspect":schemars::schema_for!(crate::submissions::Inspect),
         "Config":schemars::schema_for!(Config),
         "SavedConnection":schemars::schema_for!(crate::connection::Command),
@@ -987,6 +1003,7 @@ pub fn openapi_value() -> Value {
                 ("POST", "lifecycle") => Some("Lifecycle"),
                 ("POST", "saved-connection") => Some("SavedConnection"),
                 ("POST", "credentials/slack") => Some("Credentials"),
+                ("POST", "credentials/acp") => Some("AcpCredentialRotation"),
                 ("POST", "check") => Some("Check"),
                 ("POST", "setup/slack") => Some("SlackSetup"),
                 ("POST", "permissions/{id}/decision") => Some("PermissionDecision"),

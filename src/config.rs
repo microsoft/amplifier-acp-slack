@@ -61,6 +61,9 @@ fn mentions() -> String {
 pub struct AcpConfig {
     pub command: String,
     pub args: Vec<String>,
+    /// Rotated only through the owner credential operation; not endpoint identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_file: Option<String>,
     pub env: BTreeMap<String, String>,
     pub secret_env: BTreeMap<String, String>,
     pub cwd: String,

@@ -339,7 +339,7 @@ impl Slack {
             return thread.to_owned();
         }
         match store.message(channel, thread) {
-            Ok(Some(root)) if !root.deleted && !(root.bot && root.thread == root.ts) => {
+            Ok(Some(root)) if !(root.deleted || root.bot && root.thread == root.ts) => {
                 String::new()
             }
             // Unknown, deleted, or coordination-root thread: fail safe and retain thread routing.

@@ -151,6 +151,93 @@ changing the Slack identity or ACP endpoint requires another installation so an
 unrelated agent cannot inherit its transcripts accidentally. Upgrading an agent
 behind an unchanged entrypoint remains independent of this connector.
 
+### Rotate a local Instance ACP credential without replacing the connection
+
+On Unix, for an existing `agent-instance acp --home /absolute/instance/home` attachment,
+the installation owner can use `api POST credentials/acp --body-file FILE`.
+The private JSON body contains a current configuration revision, the known
+Instance UUID, and the path to the new scoped ACP token file. For example:
+
+```json
+{
+  "expected_revision": 42,
+  "expected_instance_id": "12345678-1234-4234-8234-123456789abc",
+  "credential_file": "/home/operator/private-acp/slack-next.token"
+}
+```
+
+Use an absolute, canonical path to a regular file, outside the connector's
+API-managed `secrets` directory. The installation user must own both the file
+and its immediate parent; neither may grant any group or other permissions
+(for example, `0600` for the file and `0700` for its parent). Other platforms
+fail closed until equivalent credential-file privacy validation is supported.
+Prepare the token through the Instance's supported token controls; do not copy
+its owner/control fallback credential. For connected tools, request the intended
+`acp` and `tools:use` scopes there. The connector neither issues nor broadens
+Instance credentials.
+
+Disconnect through the saved connection control, or pause a standalone
+connection, and wait for its runtime and delivery to settle. Rotation refuses
+pending or running jobs, pending connection operations, and ready, sending, or
+uncertain deliveries. For `unsettled_work_or_delivery` caused by pending jobs or
+jobs left running after a stop, reconnect (or Start for a standalone connection)
+when it is safe to resume processing. An enabled runtime startup runs recovery;
+pause again after queued work and delivery settle. Interrupted turns without a
+durable result are not automatically replayed. Inspect uncertain delivery in
+Slack; do not delete evidence or resend just to unblock rotation.
+
+Rotation holds the installation's admission and runtime locks. It cannot overlap
+conversation-mode reads or writes, including verification after a mode change.
+Retry a busy conflict after the other operation finishes. Outside that conflict,
+pausing the connection does not disable conversation-mode management.
+
+Both the current and candidate attachments must initialize and report the
+expected Instance UUID, with no file or terminal capabilities offered. Keep the
+current attachment working until rotation is confirmed. If its token file is
+missing or invalid, restore a working scoped credential for the same Instance at
+the configured path through owner-controlled recovery before retrying. If the
+current attachment cannot be restored, leave the connection paused and reconcile
+through the Instance's owner controls: rotation cannot bypass that probe, even
+with an explicit `null` reference. Rotation sends no session, prompt, or Slack
+message.
+
+Only the separate `acp.credential_file` reference and configuration revision
+change. Command, target home, working directory, Slack identity, client approval
+policy, conversation/session mappings, and delivery records remain unchanged.
+Ordinary config writes cannot change the credential reference. The `acp.env` and
+`acp.secret_env` configuration maps (including values) are fixed once the connector
+has conversation history or an explicit credential reference. Admins can still
+replace the contents of API-managed named secrets used by `acp.secret_env`;
+rotation does not freeze those contents. They are separate from the owner-controlled
+token file. Other launch profiles, including credentials embedded in argv, are
+unsupported.
+
+The connection remains paused; reconnect explicitly using its normal control.
+After an unknown response, inspect the current configuration and audit revision
+before another request. A successful rotation proves identity initialization,
+not token scope, connected-tool access, or session restoration. Verify those
+separately. On a subsequent conversation turn after reconnect, a non-authentication
+`session/load` failure can create a new session from Slack context. An authentication
+failure or failed `session/resume` does not replace the saved binding. See
+[conversation/session routing](architecture.md#conversationsession-routing).
+
+Before a deliberate downgrade to a binary predating `acp.credential_file`,
+keep the patched binary running, pause and settle the connection, and use this
+same owner-only operation with a fresh `expected_revision`, the same
+`expected_instance_id`, and explicit `"credential_file": null`. The field must
+be present; omission is rejected. This deliberately restores the existing
+implicit credential policy, which can have broader authority: it is a rollback
+operation, not a way to obtain connected-tool access. Both current and implicit
+attachments must initialize as the expected Instance, under the same locks and
+settled-delivery checks. Verify the new revision and that the field is omitted
+from persisted configuration before invoking the maintained binary rollback.
+Do not perform such a downgrade while the reference is present, or repair the
+configuration on disk after a failed rollback. If implicit authentication cannot
+be verified, retain the patched binary and reconcile through owner controls;
+never clear bindings, delivery evidence or history. This pre-downgrade sequence
+does not change the updater's recovery journal or authorize replay of an
+interrupted update.
+
 ## Staying up
 
 The service installed from source uses `Restart=always`. It comes back five

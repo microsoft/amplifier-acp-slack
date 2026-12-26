@@ -225,6 +225,15 @@ impl Store {
         Ok(json!({"items":items}))
     }
     pub fn assert_endpoint_change_allowed(&self, old: &Config, new: &Config) -> Result<()> {
+        ensure!(
+            old.acp.credential_file == new.acp.credential_file,
+            "Use the owner ACP credential rotation operation to change the credential reference"
+        );
+        ensure!(
+            old.acp.credential_file.is_none()
+                || crate::driver::endpoint_key(old) == crate::driver::endpoint_key(new),
+            "A rotated credential remains bound to its verified ACP endpoint"
+        );
         let bound: i64 = self.db.query_row(
             "SELECT (SELECT COUNT(*) FROM messages)+(SELECT COUNT(*) FROM session_bindings)",
             [],
