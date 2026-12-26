@@ -131,6 +131,9 @@ async fn inspect(
     change: Option<Change>,
     actor: Option<String>,
 ) -> ApiResult<Json<Value>> {
+    // Take the shared lease before reading the config, and keep it through
+    // the driver's verification reconnect, if any.
+    let _attachment = crate::acp_credential::AttachmentUse::ConversationMode.guard(&state.home)?;
     let (_guard, config, session, input) = prepare(
         &state,
         &context,

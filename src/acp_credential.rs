@@ -11,7 +11,43 @@ use axum::{Json, extract::State, http::HeaderMap};
 use fs2::FileExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+    sync::Arc,
+};
+
+pub(crate) enum AttachmentUse {
+    ConversationMode,
+    Rotation,
+}
+
+impl AttachmentUse {
+    /// Runtime and connection checks already have their own gates. Mode
+    /// requests can open ACP even while paused, so they must share this gate
+    /// with rotation, without serializing different conversations.
+    pub(crate) fn guard(self, home: &Path) -> ApiResult<File> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(home.join("acp-attachment.lock"))?;
+        let locked = match self {
+            Self::ConversationMode => FileExt::try_lock_shared(&file),
+            Self::Rotation => FileExt::try_lock_exclusive(&file),
+        };
+        match locked {
+            Ok(()) => Ok(file),
+            Err(error) if crate::process::lock_busy(&error) => Err(ApiError::conflict(
+                json!({"error":"connection_or_installation_busy"}),
+            )),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
 
 /// Deliberately narrow: an existing local Instance attachment, never a new target
 /// or arbitrary command/argument edit. References are absolute private files.
@@ -136,6 +172,7 @@ pub async fn rotate(
         .map_err(|_| ApiError::conflict(json!({"error":"connection_setup_busy"})))?;
     let _admission = lock(&state.home, "updates/admission.lock")?;
     let _process = lock(&state.home, "process.lock")?;
+    let _attachment = AttachmentUse::Rotation.guard(&state.home)?;
     let old = state.instance_config();
     if old.revision != body.expected_revision {
         return Err(ApiError::conflict(json!({"revision":old.revision})));
@@ -153,7 +190,7 @@ pub async fn rotate(
             json!({"error":"unsettled_work_or_delivery"}),
         ));
     }
-    uuid::Uuid::parse_str(&body.expected_instance_id)
+    let expected_instance_id = uuid::Uuid::parse_str(&body.expected_instance_id)
         .map_err(|_| ApiError::bad("An expected instance UUID is required"))?;
     let reference = body
         .credential_file
@@ -183,7 +220,7 @@ pub async fn rotate(
             .map_err(|_| {
                 ApiError::bad("ACP identity initialization failed; configuration unchanged")
             })?;
-        if identity != body.expected_instance_id {
+        if identity != expected_instance_id {
             return Err(ApiError::bad(
                 "ACP instance identity mismatch; configuration unchanged",
             ));
@@ -209,9 +246,9 @@ pub async fn rotate(
         "acp_credential_rotated",
         json!({
             "revision":candidate.revision, "actor":principal.actor,
-            "instance_id":body.expected_instance_id
+            "instance_id":expected_instance_id.to_string()
         }),
     )?;
     Ok(Json(json!({"ok":true,"revision":candidate.revision,
-        "instance_id":body.expected_instance_id,"enabled":false})))
+        "instance_id":expected_instance_id.to_string(),"enabled":false})))
 }

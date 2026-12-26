@@ -4,6 +4,7 @@
 use acp_slack_adapter::{
     auth,
     config::{Config, private_dir, private_write},
+    model::Message,
     server,
     state::{AppState, now_ms},
     store::Store,
@@ -20,34 +21,70 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tower::ServiceExt;
 
 const INSTANCE: &str = "11111111-2222-4333-8444-555555555555";
 const OTHER: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const CONVERSATION: &str = "12345678-1234-4234-8234-123456789abc";
 const ROUTE: &str = "/api/v1/credentials/acp";
 const SECRET: &str = "fictional-credential-never-in-audit";
 
-// Log before responding so a completed request is sufficient evidence of exactly
-// which methods/capabilities were used. Any session, prompt, or other request is
-// logged and rejected. The fixture never reads the credential contents.
+// Log before responding. By default, only initialize is allowed; the
+// conversation variant also serves one saved fictional session, never prompts.
+// Neither variant reads the credential contents.
 const AGENT: &str = r#"#!/usr/bin/env python3
-import json, pathlib, sys
+import json, pathlib, sys, time
 root = pathlib.Path(__file__).parent
 candidate = '--token-file' in sys.argv
 mode_file = root / ('candidate-mode' if candidate else 'old-mode')
 mode = mode_file.read_text().strip() if mode_file.exists() else 'ok'
+saved_mode = root / 'saved-conversation-mode'
+
+def barrier(stage):
+    if not (root / (stage + '.arm')).exists():
+        return
+    (root / (stage + '.entered')).touch()
+    deadline = time.monotonic() + 25
+    while not (root / (stage + '.release')).exists():
+        if time.monotonic() >= deadline:
+            raise RuntimeError('fixture barrier was not released: ' + stage)
+        time.sleep(0.01)
+
 for line in sys.stdin:
     request = json.loads(line)
+    method = request.get('method')
+    params = request.get('params', {})
     with (root / 'protocol.jsonl').open('a') as log:
         log.write(json.dumps({'argv': sys.argv[1:], 'request': request}) + '\n')
-    if request.get('method') != 'initialize':
+    if mode == 'conversation' and method == 'session/load':
+        assert params['sessionId'] == 'retained-session'
+        barrier('session-load')
+        current = saved_mode.read_text() if saved_mode.exists() else 'ask'
+        result = {'result': {'modes': {'currentModeId': current, 'availableModes': [
+            {'id': 'ask', 'name': 'Ask'}, {'id': 'fixture-mode', 'name': 'Fixture mode'}]}}}
+    elif mode == 'conversation' and method == 'session/set_mode':
+        assert params == {'sessionId': 'retained-session', 'modeId': 'fixture-mode'}
+        saved_mode.write_text(params['modeId'])
+        result = {'result': {}}
+    elif method != 'initialize':
         result = {'error': {'code': -32601, 'message': 'initialize only'}}
     elif mode == 'fail':
         result = {'error': {'code': -32000, 'message': 'fictional-credential-never-in-audit'}}
     else:
-        identity = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' if mode == 'wrong' else '11111111-2222-4333-8444-555555555555'
+        if candidate and params.get('clientCapabilities') == {}:
+            barrier('candidate-initialize')
+        elif mode == 'conversation' and saved_mode.exists() and params.get('clientCapabilities'):
+            barrier('verify-initialize')
+        identity = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' if mode in ('wrong', 'uppercase', 'urn') else '11111111-2222-4333-8444-555555555555'
+        if mode == 'uppercase':
+            identity = identity.upper()
+        if mode == 'urn':
+            identity = 'urn:uuid:' + identity
         init = {'protocolVersion': 1, 'agentCapabilities': {}, 'agentInfo': {'name': 'fixture', 'version': '1'}, '_meta': {'io.github.bkrabach.agent-instance': {'instanceId': identity}}}
+        if mode == 'conversation':
+            init['agentCapabilities']['loadSession'] = True
         if mode == 'missing':
             init.pop('_meta')
         if mode == 'malformed':
@@ -114,6 +151,21 @@ impl Fixture {
         private_write(&self.root.join(format!("{which}-mode")), mode.as_bytes()).unwrap();
     }
 
+    fn signal(&self, stage: &str, marker: &str) {
+        private_write(&self.root.join(format!("{stage}.{marker}")), b"").unwrap();
+    }
+
+    async fn await_barrier(&self, stage: &str) {
+        let entered = self.root.join(format!("{stage}.entered"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ACP fixture did not reach {stage}: {:?}", self.protocol()));
+    }
+
     fn protocol(&self) -> Vec<Value> {
         fs::read_to_string(self.root.join("protocol.jsonl"))
             .unwrap_or_default()
@@ -148,7 +200,7 @@ impl Fixture {
             .unwrap();
         store
             .bind_session(
-                "12345678-1234-4234-8234-123456789abc",
+                CONVERSATION,
                 &endpoint(&c),
                 "retained-session",
                 true,
@@ -174,6 +226,39 @@ impl Fixture {
             .unwrap();
     }
 
+    fn seed_conversation(&self) {
+        self.seed_history();
+        self.mode("old", "conversation");
+        self.mode("candidate", "conversation");
+        let message = Message {
+            team: "T_FIXTURE".into(),
+            channel: "C_FIXTURE".into(),
+            thread: "1.0".into(),
+            ts: "1.1".into(),
+            revision: "1.1".into(),
+            sender: "U_FIXTURE".into(),
+            bot: false,
+            text: "Fictional saved conversation".into(),
+            deleted: false,
+            files: vec![],
+        };
+        self.state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    message.channel,
+                    message.ts,
+                    CONVERSATION,
+                    message.revision,
+                    serde_json::to_string(&message).unwrap()
+                ],
+            )
+            .unwrap();
+    }
+
     fn audit(&self) -> Vec<(String, String)> {
         let db = self.state.db.lock().unwrap();
         let mut stmt = db
@@ -186,10 +271,23 @@ impl Fixture {
     }
 
     async fn rotate(&self, body: Value) -> (StatusCode, Value) {
+        self.rotate_on(self.state.clone(), body).await
+    }
+
+    async fn rotate_on(&self, state: Arc<AppState>, body: Value) -> (StatusCode, Value) {
+        request(state, "POST", ROUTE, Some(&self.token), None, body).await
+    }
+
+    async fn conversation_mode(&self, state: Arc<AppState>, method: &str) -> (StatusCode, Value) {
+        let body = if method == "POST" {
+            json!({"mode_id":"fixture-mode","expected_session_id":"retained-session"})
+        } else {
+            Value::Null
+        };
         request(
-            self.state.clone(),
-            "POST",
-            ROUTE,
+            state,
+            method,
+            &format!("/api/v1/conversations/{CONVERSATION}/mode"),
             Some(&self.token),
             None,
             body,
@@ -525,6 +623,27 @@ async fn invalid_expected_uuid_is_rejected_before_probing() {
     let mut body = f.body();
     body["expected_instance_id"] = json!("not-a-uuid");
     f.rejected(body, StatusCode::BAD_REQUEST, 0).await;
+}
+
+#[tokio::test]
+async fn equivalent_uuid_spellings_match_and_emit_the_canonical_identity() {
+    for expected in [OTHER.to_ascii_uppercase(), format!("urn:uuid:{OTHER}")] {
+        let f = Fixture::new();
+        f.mode("old", "uppercase");
+        f.mode("candidate", "urn");
+        let mut body = f.body();
+        body["expected_instance_id"] = json!(expected);
+        let (status, response) = f.rotate(body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["instance_id"], OTHER);
+        let audit = f.audit();
+        assert_eq!(audit[0].0, "acp_credential_rotated");
+        assert_eq!(
+            serde_json::from_str::<Value>(&audit[0].1).unwrap()["instance_id"],
+            OTHER
+        );
+        f.assert_initialize_only(2);
+    }
 }
 
 #[tokio::test]
@@ -1065,5 +1184,151 @@ async fn revision_checked_race_has_exactly_one_winner_and_no_replayed_probe() {
             .count(),
         1
     );
+    f.assert_initialize_only(2);
+}
+
+#[tokio::test]
+async fn mode_get_and_set_verification_reconnect_refuse_rotation() {
+    for (method, stage, expected_mode, expected_methods) in [
+        (
+            "GET",
+            "session-load",
+            "ask",
+            &["initialize", "session/load"][..],
+        ),
+        (
+            "POST",
+            "verify-initialize",
+            "fixture-mode",
+            &[
+                "initialize",
+                "session/load",
+                "session/set_mode",
+                "initialize",
+            ][..],
+        ),
+    ] {
+        let f = Fixture::new();
+        f.seed_conversation();
+        // Different AppStates share the installation but not in-memory gates.
+        let rotation_state = Arc::new(AppState::open(f.root.clone()).unwrap());
+        let before = f.config_bytes();
+        let body = f.body();
+        f.signal(stage, "arm");
+        let ((status, response), ()) =
+            tokio::join!(f.conversation_mode(f.state.clone(), method), async {
+                f.await_barrier(stage).await;
+                let log = f.protocol();
+                let methods: Vec<_> = log
+                    .iter()
+                    .map(|event| event["request"]["method"].as_str().unwrap())
+                    .collect();
+                assert_eq!(methods, expected_methods);
+                let audit = f.audit();
+                let (status, response) = f.rotate_on(rotation_state.clone(), body.clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{response}");
+                assert_eq!(
+                    response["detail"]["error"],
+                    "connection_or_installation_busy"
+                );
+                assert_eq!(f.protocol(), log);
+                assert_eq!(f.config_bytes(), before);
+                assert_eq!(f.audit(), audit);
+                f.signal(stage, "release");
+            });
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["current_mode_id"], expected_mode);
+        let (status, response) = f.rotate_on(rotation_state, body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+}
+
+#[tokio::test]
+async fn rotation_candidate_probe_refuses_both_mode_get_and_set() {
+    let f = Fixture::new();
+    f.seed_conversation();
+    let mode_state = Arc::new(AppState::open(f.root.clone()).unwrap());
+    let before = f.config_bytes();
+    let audit = f.audit();
+    let stage = "candidate-initialize";
+    f.signal(stage, "arm");
+    let ((status, response), ()) = tokio::join!(f.rotate(f.body()), async {
+        f.await_barrier(stage).await;
+        f.assert_initialize_only(2);
+        for method in ["GET", "POST"] {
+            let (status, response) = f.conversation_mode(mode_state.clone(), method).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{method}: {response}");
+            assert_eq!(
+                response["detail"]["error"],
+                "connection_or_installation_busy"
+            );
+        }
+        assert_eq!(f.config_bytes(), before);
+        assert_eq!(f.audit(), audit);
+        assert!(!f.root.join("saved-conversation-mode").exists());
+        f.assert_initialize_only(2);
+        f.signal(stage, "release");
+    });
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, response) = f.conversation_mode(f.state.clone(), "GET").await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["current_mode_id"], "ask");
+    assert_eq!(f.protocol()[2]["argv"][4], json!(f.credential));
+}
+
+#[tokio::test]
+async fn rotation_rechecks_pending_connection_operation_after_probing() {
+    let f = Fixture::new();
+    let before = f.config_bytes();
+    let pending = json!({"action":"pause","outcome":"unknown"});
+    let stage = "candidate-initialize";
+    f.signal(stage, "arm");
+    let ((status, response), ()) = tokio::join!(f.rotate(f.body()), async {
+        f.await_barrier(stage).await;
+        f.state
+            .set_record("connection_control", "pending", pending.clone())
+            .unwrap();
+        f.signal(stage, "release");
+    });
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["detail"]["error"], "connection_operation_pending");
+    assert_eq!(f.config_bytes(), before);
+    assert!(f.state.instance_config().acp.credential_file.is_none());
+    assert_eq!(
+        f.state.get_record("connection_control", "pending").unwrap(),
+        Some(pending)
+    );
+    assert!(f.audit().is_empty());
+    f.assert_initialize_only(2);
+}
+
+#[tokio::test]
+async fn rotation_rechecks_revision_after_probing_without_overwriting_newer_config() {
+    let f = Fixture::new();
+    let mut newer = f.state.instance_config();
+    newer.revision += 1;
+    let stage = "candidate-initialize";
+    f.signal(stage, "arm");
+    // Inject a newer snapshot after the initial check, without reentering the
+    // setup gate. This exercises the commit guard independently of pending work.
+    let ((status, response), persisted) = tokio::join!(f.rotate(f.body()), async {
+        f.await_barrier(stage).await;
+        {
+            let mut current = f.state.config.write().unwrap();
+            newer.save(&f.root).unwrap();
+            *current = newer.clone();
+        }
+        let persisted = f.config_bytes();
+        f.signal(stage, "release");
+        persisted
+    });
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["detail"]["revision"], newer.revision);
+    assert_eq!(f.config_bytes(), persisted);
+    assert_eq!(
+        serde_json::to_value(f.state.instance_config()).unwrap(),
+        serde_json::to_value(newer).unwrap()
+    );
+    assert!(f.audit().is_empty());
     f.assert_initialize_only(2);
 }

@@ -393,7 +393,7 @@ pub async fn check(c: &Config, home: &Path) -> Result<Value> {
     }).await.context("ACP connection check timed out")?
 }
 /// Credential migration probes only initialization, never sessions or prompts.
-pub(crate) async fn credential_identity(c: &Config, home: &Path) -> Result<String> {
+pub(crate) async fn credential_identity(c: &Config, home: &Path) -> Result<uuid::Uuid> {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut client = Client::start(c, home).await?;
         let init = client
@@ -411,8 +411,7 @@ pub(crate) async fn credential_identity(c: &Config, home: &Path) -> Result<Strin
         let id = init["_meta"]["io.github.bkrabach.agent-instance"]["instanceId"]
             .as_str()
             .context("Endpoint did not attest an instance identity")?;
-        uuid::Uuid::parse_str(id)?;
-        Ok(id.to_owned())
+        Ok(uuid::Uuid::parse_str(id)?)
     })
     .await
     .context("ACP identity initialization timed out")?
