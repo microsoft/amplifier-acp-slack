@@ -70,6 +70,15 @@ pub fn advertised(c: &Config) -> Value {
     caps["elicitation"] = json!({"form":{},"url":{}});
     caps
 }
+/// Job-scoped publishing is independent of local filesystem/terminal grants and
+/// remains available when outgoing attachments are disabled.
+pub fn reply_tools(c: &Config) -> Vec<Value> {
+    let mut tools = vec![crate::artifacts::tool()];
+    if c.media.outgoing {
+        tools.push(crate::file_reply::tool());
+    }
+    tools
+}
 pub fn validate_local(c: &Config) -> Result<Vec<PathBuf>> {
     let p = &c.acp.client;
     if !(p.read_text_file || p.write_text_file || p.terminal) {

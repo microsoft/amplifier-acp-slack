@@ -1,5 +1,6 @@
 pub mod acp_auth;
 mod answer;
+pub mod artifacts;
 pub mod attention;
 pub mod auth;
 pub mod client_tools;
