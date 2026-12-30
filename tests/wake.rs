@@ -551,3 +551,223 @@ async fn mcp_wake_survives_turn_grant_expiry_is_scoped_and_revokes_prior_windows
 
     server.abort();
 }
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+struct OwnerDm {
+    home: tempfile::TempDir,
+    state: Arc<AppState>,
+    store: Store,
+    job_id: String,
+    slack: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for OwnerDm {
+    fn drop(&mut self) {
+        self.slack.abort();
+    }
+}
+
+impl OwnerDm {
+    async fn new(wake_ttl_days: Option<u32>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Mutex::new(FakeSlack::default()));
+        {
+            let mut f = fake.lock().unwrap();
+            f.info.insert(
+                "DOWNER".into(),
+                json!({"id": "DOWNER", "is_im": true, "user": "UOWNER"}),
+            );
+            f.members
+                .insert("DOWNER".into(), vec!["UOWNER".into(), "UBOT".into()]);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slack = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/api/{method}", get(fake_slack_api))
+                .with_state(fake);
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut config = Config::new("Wake TTL test".into(), "tester".into());
+        config.enabled = true;
+        config.context.enabled = true;
+        config.context.owner_slack_user_id = "UOWNER".into();
+        config.context.wake_ttl_days = wake_ttl_days;
+        config.server.public_url = Some("https://localhost:18444".into());
+        config.slack.team_id = "TTEST".into();
+        config.slack.bot_user_id = "UBOT".into();
+        config.slack.allow_dms = true;
+        config.slack.loopback_test = true;
+        config.slack.api_base = format!("http://{addr}/api/");
+        config.save(home.path()).unwrap();
+        private_write(
+            &home.path().join("secrets/slack.json"),
+            br#"{"app_token":"test-app","bot_token":"test-bot"}"#,
+        )
+        .unwrap();
+
+        let mut store = Store::open(home.path()).unwrap();
+        let job_id = seed_dm(&mut store, "TTEST", "DOWNER", "UOWNER");
+        let state = Arc::new(AppState::open(home.path().to_path_buf()).unwrap());
+        Self {
+            home,
+            state,
+            store,
+            job_id,
+            slack,
+        }
+    }
+
+    fn grant(&self, channel: &str, synthetic: bool) -> String {
+        let mut input = json!({
+            "job_id": self.job_id,
+            "conversation": {"channel": channel, "thread": ""},
+            "trigger": {"sender": "UOWNER", "bot": false}
+        });
+        if synthetic {
+            input["agent_wake"] = json!({"source": "agent_wake", "id": "w", "note": "check"});
+        }
+        context::issue_grant(&self.state.instance_config(), self.home.path(), &input).unwrap()
+    }
+
+    fn newest_wake_deadline(&self) -> i64 {
+        self.store
+            .db
+            .query_row(
+                "SELECT wake_expires_at FROM context_grants ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Stand in for elapsed time by moving every stored deadline into the past.
+    fn age(&self, days: i64) {
+        self.store
+            .db
+            .execute(
+                "UPDATE context_grants SET expires_at=expires_at-?1, wake_expires_at=CASE WHEN wake_expires_at>0 THEN wake_expires_at-?1 ELSE 0 END",
+                [days * DAY_MS],
+            )
+            .unwrap();
+    }
+
+    async fn call(&self, token: &str, method: &str, params: Value) -> (StatusCode, Value) {
+        mcp_call(
+            &self.state,
+            token,
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+        )
+        .await
+    }
+
+    async fn list(&self, token: &str) -> (StatusCode, Value) {
+        self.call(token, "tools/list", json!({})).await
+    }
+}
+
+fn assert_expired((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"]["code"], "grant_expired");
+}
+
+fn assert_rejected_without_code((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["detail"], Value::Null);
+}
+
+fn assert_wake_only((status, body): (StatusCode, Value)) {
+    assert_eq!(status, StatusCode::OK);
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "wake");
+}
+
+#[tokio::test]
+async fn wake_window_defaults_to_seven_days_and_can_be_lengthened_or_made_durable() {
+    for (ttl, days) in [(None, 7), (Some(30), 30)] {
+        let dm = OwnerDm::new(ttl).await;
+        let before = acp_slack_adapter::model::now_ms();
+        let token = dm.grant("DOWNER", false);
+        let after = acp_slack_adapter::model::now_ms();
+        let deadline = dm.newest_wake_deadline();
+        assert!((before + days * DAY_MS..=after + days * DAY_MS).contains(&deadline));
+
+        dm.age(days - 1);
+        assert_wake_only(dm.list(&token).await);
+        dm.age(2);
+        assert_expired(dm.list(&token).await);
+    }
+
+    let dm = OwnerDm::new(Some(0)).await;
+    let token = dm.grant("DOWNER", false);
+    assert_eq!(dm.newest_wake_deadline(), i64::MAX);
+    dm.age(3650);
+    assert_wake_only(dm.list(&token).await);
+    // Durability covers only wake; turn tools still end with the turn grant.
+    assert_expired(
+        dm.call(
+            &token,
+            "tools/call",
+            json!({"name": "slack_context_list", "arguments": {}}),
+        )
+        .await,
+    );
+    let (status, woken) = dm
+        .call(
+            &token,
+            "tools/call",
+            json!({"name": "wake", "arguments": {"id": "after-ten-years"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(woken["result"]["structuredContent"]["queued"], true);
+
+    // A wake turn carries the durable window forward to its own grant.
+    let inherited = dm.grant("DOWNER", true);
+    dm.age(3650);
+    assert_wake_only(dm.list(&inherited).await);
+}
+
+#[tokio::test]
+async fn lapsed_wake_grant_is_reported_as_expired_and_stays_lapsed() {
+    let dm = OwnerDm::new(None).await;
+    let token = dm.grant("DOWNER", false);
+    dm.age(8);
+
+    // Issuing elsewhere runs cleanup, and a wake turn cannot reopen the window.
+    dm.grant("DOTHER", false);
+    dm.grant("DOWNER", true);
+    assert_eq!(dm.newest_wake_deadline(), 0);
+    assert_expired(dm.list(&token).await);
+    assert_rejected_without_code(dm.list(&"0".repeat(64)).await);
+
+    // The next human turn replaces the lapsed window, which is then cleaned up.
+    let fresh = dm.grant("DOWNER", false);
+    dm.grant("DOTHER", false);
+    assert_rejected_without_code(dm.list(&token).await);
+
+    // A grant invalidated by a configuration change is not called expired.
+    dm.age(8);
+    dm.state.config.write().unwrap().revision += 1;
+    assert_rejected_without_code(dm.list(&fresh).await);
+}
+
+#[test]
+fn wake_ttl_is_written_only_when_set() {
+    let mut config = Config::new("Wake TTL".into(), "tester".into());
+    let saved = serde_json::to_value(&config).unwrap();
+    assert!(saved["context"].get("wake_ttl_days").is_none());
+    assert_eq!(
+        serde_json::from_value::<Config>(saved)
+            .unwrap()
+            .context
+            .wake_ttl_days,
+        None
+    );
+    config.context.wake_ttl_days = Some(0);
+    let saved = serde_json::to_value(&config).unwrap();
+    assert_eq!(saved["context"]["wake_ttl_days"], 0);
+}

@@ -52,6 +52,11 @@ pub struct ContextConfig {
     pub owner_slack_user_id: String,
     /// Limit non-owner grants originating in a thread to that thread.
     pub thread_only_grants: bool,
+    /// Days a top-level human turn keeps its wake-only grant. Unset means 7;
+    /// 0 never expires. Written only when set, so earlier configuration files
+    /// stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_ttl_days: Option<u32>,
 }
 fn mentions() -> String {
     "mentions".into()
