@@ -215,11 +215,27 @@ pub fn issue_grant(c: &Config, home: &Path, input: &Value) -> Result<String> {
         "DELETE FROM context_grants WHERE expires_at<=?1 AND wake_expires_at=0",
         [now],
     )?;
+    // Older revisions are never accepted again. Strictly older, so a turn still
+    // holding a previous configuration cannot drop newer grants.
+    tx.execute(
+        "DELETE FROM context_grants WHERE json_extract(value,'$.revision')<?1",
+        [i64::try_from(c.revision)?],
+    )?;
     let wake_expires = if wake_eligible(&grant) {
+        // Only a window that load_grant_scope would still accept can be inherited.
         let existing_max: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(wake_expires_at),0) FROM context_grants WHERE wake_expires_at>?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.thread')=?3",
-                params![now, grant.channel, grant.thread],
+                "SELECT COALESCE(MAX(wake_expires_at),0) FROM context_grants WHERE wake_expires_at>?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.thread')=?3 AND json_extract(value,'$.adapter_id')=?4 AND json_extract(value,'$.revision')=?5 AND json_extract(value,'$.team')=?6 AND json_extract(value,'$.bot_user')=?7 AND json_extract(value,'$.configured_owner')=?8",
+                params![
+                    now,
+                    grant.channel,
+                    grant.thread,
+                    grant.adapter_id,
+                    i64::try_from(grant.revision)?,
+                    grant.team,
+                    grant.bot_user,
+                    grant.configured_owner
+                ],
                 |r| r.get(0),
             )?;
         // Synthetic wake/continuation turns inherit at most the remaining window from

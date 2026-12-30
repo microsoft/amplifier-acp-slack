@@ -76,8 +76,11 @@ above. Releases without this setting reject a configuration that contains it, so
 remove it before rolling back.
 
 An expired grant is refused with HTTP 401 and `detail.code` set to
-`grant_expired`; other rejected tokens carry no code. The code is best-effort:
-once an expired grant has been cleaned up, its token is an ordinary 401.
+`grant_expired`; other rejected tokens carry no code. The code applies to the
+requested capability: after the turn window ends, a non-wake call can return
+`grant_expired` while the same grant's wake window is still open. The code is
+best-effort: once an expired grant has been cleaned up, its token is an ordinary
+401.
 
 For cross-experience retrieval, the optional `agent-instance.context/1` provider
 uses `/context/v1/query`, authenticated with a dedicated token carrying `context`

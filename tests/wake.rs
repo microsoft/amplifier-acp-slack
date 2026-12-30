@@ -643,6 +643,13 @@ impl OwnerDm {
             .unwrap()
     }
 
+    fn grant_count(&self) -> i64 {
+        self.store
+            .db
+            .query_row("SELECT COUNT(*) FROM context_grants", [], |r| r.get(0))
+            .unwrap()
+    }
+
     /// Stand in for elapsed time by moving every stored deadline into the past.
     fn age(&self, days: i64) {
         self.store
@@ -753,6 +760,45 @@ async fn lapsed_wake_grant_is_reported_as_expired_and_stays_lapsed() {
     dm.age(8);
     dm.state.config.write().unwrap().revision += 1;
     assert_rejected_without_code(dm.list(&fresh).await);
+}
+
+#[tokio::test]
+async fn configuration_change_cannot_be_undone_by_a_wake_turn() {
+    // A revision bump, and a hand edit that changes identity without one.
+    let changes: [fn(&mut Config); 2] = [
+        |c| c.revision += 1,
+        |c| c.slack.bot_user_id = "UOTHERBOT".into(),
+    ];
+    for change in changes {
+        let dm = OwnerDm::new(Some(0)).await;
+        let before = dm.grant("DOWNER", false);
+        change(&mut dm.state.config.write().unwrap());
+
+        let woken = dm.grant("DOWNER", true);
+        assert_eq!(dm.newest_wake_deadline(), 0);
+        dm.age(1);
+        assert_expired(dm.list(&woken).await);
+        assert_rejected_without_code(dm.list(&before).await);
+    }
+}
+
+#[tokio::test]
+async fn cleanup_drops_grants_from_older_revisions_only() {
+    let dm = OwnerDm::new(Some(0)).await;
+    let old_config = dm.state.instance_config();
+    dm.grant("DOWNER", false);
+    dm.state.config.write().unwrap().revision += 1;
+    dm.grant("DOTHER", false);
+    assert_eq!(dm.grant_count(), 1);
+
+    // A turn still holding the previous configuration leaves newer grants alone.
+    let stale = json!({
+        "job_id": dm.job_id,
+        "conversation": {"channel": "DOWNER", "thread": ""},
+        "trigger": {"sender": "UOWNER", "bot": false}
+    });
+    context::issue_grant(&old_config, dm.home.path(), &stale).unwrap();
+    assert_eq!(dm.grant_count(), 2);
 }
 
 #[test]
