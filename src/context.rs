@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 const GRANT_LIFETIME_MS: i64 = 30 * 60 * 1000;
-const WAKE_GRANT_LIFETIME_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_WAKE_TTL_DAYS: u32 = 7;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_MESSAGES: usize = 40;
 const MAX_TEXT_CHARS: usize = 16_000;
 const MAX_LIST_PAGES: usize = 3;
@@ -142,6 +143,25 @@ fn wake_eligible(grant: &Grant) -> bool {
     grant.job_id.is_some() && !grant.actor_bot && grant.thread.is_empty()
 }
 
+/// Expiry of a wake window opened at `now`. `context.wake_ttl_days = 0` is
+/// durable: the largest timestamp the existing column holds.
+fn wake_deadline(c: &Config, now: i64) -> i64 {
+    match c.context.wake_ttl_days.unwrap_or(DEFAULT_WAKE_TTL_DAYS) {
+        0 => i64::MAX,
+        days => now + i64::from(days) * DAY_MS,
+    }
+}
+
+/// Still 401, but a caller can tell a lapsed grant from a token never accepted.
+fn grant_expired() -> ApiError {
+    ApiError(
+        StatusCode::UNAUTHORIZED,
+        "This conversation grant has expired; a new turn in the conversation issues a fresh one"
+            .into(),
+        Some(json!({"code":"grant_expired"})),
+    )
+}
+
 fn grant_store(home: &Path) -> Result<Store> {
     Store::open(home)
 }
@@ -189,23 +209,41 @@ pub fn issue_grant(c: &Config, home: &Path, input: &Value) -> Result<String> {
     let tx = store
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A lapsed wake window stays until a newer one replaces it (at most one per
+    // conversation), so its holder is told it expired rather than never existed.
     tx.execute(
-        "DELETE FROM context_grants WHERE expires_at<=?1 AND wake_expires_at<=?1",
+        "DELETE FROM context_grants WHERE expires_at<=?1 AND wake_expires_at=0",
         [now],
     )?;
+    // Older revisions are never accepted again. Strictly older, so a turn still
+    // holding a previous configuration cannot drop newer grants.
+    tx.execute(
+        "DELETE FROM context_grants WHERE json_extract(value,'$.revision')<?1",
+        [i64::try_from(c.revision)?],
+    )?;
     let wake_expires = if wake_eligible(&grant) {
+        // Only a window that load_grant_scope would still accept can be inherited.
         let existing_max: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(wake_expires_at),0) FROM context_grants WHERE wake_expires_at>?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.thread')=?3",
-                params![now, grant.channel, grant.thread],
+                "SELECT COALESCE(MAX(wake_expires_at),0) FROM context_grants WHERE wake_expires_at>?1 AND json_extract(value,'$.channel')=?2 AND json_extract(value,'$.thread')=?3 AND json_extract(value,'$.adapter_id')=?4 AND json_extract(value,'$.revision')=?5 AND json_extract(value,'$.team')=?6 AND json_extract(value,'$.bot_user')=?7 AND json_extract(value,'$.configured_owner')=?8",
+                params![
+                    now,
+                    grant.channel,
+                    grant.thread,
+                    grant.adapter_id,
+                    i64::try_from(grant.revision)?,
+                    grant.team,
+                    grant.bot_user,
+                    grant.configured_owner
+                ],
                 |r| r.get(0),
             )?;
         // Synthetic wake/continuation turns inherit at most the remaining window from
-        // the last human turn, never extending the 7-day wake lifetime indefinitely.
+        // the last human turn, never extending the wake lifetime on their own.
         let target = if synthetic {
-            existing_max.min(now + WAKE_GRANT_LIFETIME_MS)
+            existing_max.min(wake_deadline(c, now))
         } else {
-            now + WAKE_GRANT_LIFETIME_MS
+            wake_deadline(c, now)
         };
         if target > now {
             // Keep at most one active wake window per conversation.
@@ -242,8 +280,8 @@ fn load_grant_scope(c: &Config, home: &Path, token: &str) -> ApiResult<(Grant, b
     let row: Option<(String, i64, i64)> = store
         .db
         .query_row(
-            "SELECT value,expires_at,wake_expires_at FROM context_grants WHERE hash=?1 AND (expires_at>?2 OR wake_expires_at>?2)",
-            params![auth::digest(token), now],
+            "SELECT value,expires_at,wake_expires_at FROM context_grants WHERE hash=?1",
+            [auth::digest(token)],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -257,13 +295,16 @@ fn load_grant_scope(c: &Config, home: &Path, token: &str) -> ApiResult<(Grant, b
     {
         return Err(ApiError::unauthorized());
     }
+    if expires_at <= now && wake_expires_at <= now {
+        return Err(grant_expired());
+    }
     Ok((grant, expires_at > now, wake_expires_at > now))
 }
 
 fn load_grant(c: &Config, home: &Path, token: &str) -> ApiResult<Grant> {
     let (grant, turn_active, _) = load_grant_scope(c, home, token)?;
     if !turn_active {
-        return Err(ApiError::unauthorized());
+        return Err(grant_expired());
     }
     Ok(grant)
 }
@@ -1378,7 +1419,7 @@ pub async fn mcp(
                 ));
             }
             if !turn_active {
-                return Err(ApiError::unauthorized());
+                return Err(grant_expired());
             }
             if let Some(name) = body["params"]["name"]
                 .as_str()

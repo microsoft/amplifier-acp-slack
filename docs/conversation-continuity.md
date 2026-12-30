@@ -62,8 +62,25 @@ session setup/load supplies a short-lived HTTP MCP descriptor. The adapter expos
 `slack_context_list`, `slack_context_read`, `slack_context_search` and
 `slack_context_orientation` at
 `/context/mcp`. These tools cannot post messages or change Slack configuration.
-For top-level human turns, the latest grant also carries a 7-day wake-only window (at most one active per conversation, invalidated by configuration changes or revoked Slack membership) exposing only the idempotent out-of-band `wake({id, note})` tool after the 30-minute turn grant expires; all read/context/turn tools remain strictly bounded to the 30-minute window.
+For top-level human turns, the latest grant also carries a wake-only window (at most one active per conversation, invalidated by configuration changes or revoked Slack membership) exposing only the idempotent out-of-band `wake({id, note})` tool after the 30-minute turn grant expires; all read/context/turn tools remain strictly bounded to the 30-minute window.
 Generic ACP agents can use them without adopting Constellation Instance's management API.
+
+The wake window lasts 7 days by default. For an agent whose conversations can
+stay quiet longer, set `context.wake_ttl_days` in the connector configuration
+(`adapter.json`, or `PUT /api/v1/config`) to a number of days, or to `0` for a
+window that does not expire. Wake and follow-up turns never extend a window. A
+configuration change invalidates existing grants, and a lapsed grant is not
+revived, so the setting applies from each conversation's next human turn. A
+durable window is still replaced by a newer turn and invalidated as described
+above. Releases without this setting reject a configuration that contains it, so
+remove it before rolling back.
+
+An expired grant is refused with HTTP 401 and `detail.code` set to
+`grant_expired`; other rejected tokens carry no code. The code applies to the
+requested capability: after the turn window ends, a non-wake call can return
+`grant_expired` while the same grant's wake window is still open. The code is
+best-effort: once an expired grant has been cleaned up, its token is an ordinary
+401.
 
 For cross-experience retrieval, the optional `agent-instance.context/1` provider
 uses `/context/v1/query`, authenticated with a dedicated token carrying `context`
